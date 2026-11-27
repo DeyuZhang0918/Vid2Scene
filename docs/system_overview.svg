@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1720" height="940" viewBox="0 0 1720 940" role="img" aria-labelledby="title desc">
+  <title id="title">Vid2Scene 当前系统架构</title>
+  <desc id="desc">室内视频经过几何重建、对象分割、SAM3D与统一审查、sand3d资产、空间对齐和房间组装，随后进行可选米制校准以及带多帧证据、独立验收和版本回滚的Agent优化闭环。</desc>
+  <defs>
+    <linearGradient id="pageBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#f8fafc"/><stop offset="100%" stop-color="#eef2f7"/></linearGradient>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="150%"><feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0f172a" flood-opacity="0.08"/></filter>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#94a3b8"/></marker>
+    <marker id="arrowBlue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#2563eb"/></marker>
+    <style>
+      .title{font:700 30px 'Microsoft YaHei',sans-serif;fill:#0f172a}.subtitle{font:15px 'Microsoft YaHei',sans-serif;fill:#475569}
+      .cardTitle{font:700 18px 'Microsoft YaHei',sans-serif;fill:#fff}.body{font:13px 'Microsoft YaHei',sans-serif;fill:#334155}.small{font:12px 'Microsoft YaHei',sans-serif;fill:#64748b}
+      .section{font:700 16px 'Microsoft YaHei',sans-serif;fill:#0f172a}.white{fill:#fff}.arrow{stroke:#94a3b8;stroke-width:2;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1720" height="940" fill="url(#pageBg)"/>
+  <text x="60" y="52" class="title">Vid2Scene 系统架构</text>
+  <text x="60" y="82" class="subtitle">视频重建房间与可编辑对象，再通过可追溯、可回滚的 Agent 闭环持续对齐真实视频</text>
+
+  <rect x="60" y="104" width="1600" height="58" rx="14" fill="#0f172a" filter="url(#shadow)"/>
+  <text x="88" y="130" class="cardTitle">输入：室内视频 / 有序图片</text>
+  <text x="88" y="151" class="body" style="fill:#cbd5e1">AABB 矩形房间 · 闭合门窗 · 家具与结构分别处理</text>
+  <text x="1628" y="141" class="body" style="fill:#93c5fd" text-anchor="end">INPUT</text>
+  <path d="M860 162 V188" class="arrow"/>
+
+  <g transform="translate(60 194)"><rect width="300" height="238" rx="16" fill="#fff" stroke="#e2e8f0" filter="url(#shadow)"/><rect width="300" height="52" rx="16" fill="#2563eb"/><rect y="30" width="300" height="22" fill="#2563eb"/><text x="20" y="33" class="cardTitle">1  几何与房间基准</text><text x="22" y="84" class="body">VGGT-Omega：相机 / 深度 / 点云</text><text x="22" y="110" class="body">SAM3：墙、地面、天花板</text><text x="22" y="136" class="body">Z-up 对齐，冻结 AABB 墙界</text><text x="22" y="162" class="body">独立层高，不用最高家具</text><text x="22" y="207" class="small">相机 · 点云 · 房间边界 / 高度</text></g>
+  <path d="M362 313 H388" class="arrow"/>
+  <g transform="translate(392 194)"><rect width="300" height="238" rx="16" fill="#fff" stroke="#e2e8f0" filter="url(#shadow)"/><rect width="300" height="52" rx="16" fill="#0891b2"/><rect y="30" width="300" height="22" fill="#0891b2"/><text x="20" y="33" class="cardTitle">2  发现、分割与关联</text><text x="22" y="84" class="body">DeepSeek 逐步发现家具类别</text><text x="22" y="110" class="body">SAM3 视频跟踪；门 / 窗单提示</text><text x="22" y="136" class="body">轨迹关联与点云重叠去重</text><text x="22" y="162" class="body">保留遮挡、玻璃的不确定性</text><text x="22" y="207" class="small">类别 · mask 轨迹 · 初始实例</text></g>
+  <path d="M694 313 H720" class="arrow"/>
+  <g transform="translate(724 194)"><rect width="300" height="238" rx="16" fill="#fff" stroke="#e2e8f0" filter="url(#shadow)"/><rect width="300" height="52" rx="16" fill="#7c3aed"/><rect y="30" width="300" height="22" fill="#7c3aed"/><text x="20" y="33" class="cardTitle">3  完整重建与统一审查</text><text x="22" y="84" class="body">SAM3D：完整 mesh + 初始位姿 T</text><text x="22" y="110" class="body">完整网格去重</text><text x="22" y="136" class="body">DSH 按对象读取真实证据</text><text x="22" y="162" class="body">仅明确误判才删除，存疑保留</text><text x="22" y="207" class="small">sam3d_results · instance_review/</text></g>
+  <path d="M1026 313 H1052" class="arrow"/>
+  <g transform="translate(1056 194)"><rect width="300" height="238" rx="16" fill="#fff" stroke="#e2e8f0" filter="url(#shadow)"/><rect width="300" height="52" rx="16" fill="#db2777"/><rect y="30" width="300" height="22" fill="#db2777"/><text x="20" y="33" class="cardTitle">4  程序化资产与空间对齐</text><text x="22" y="84" class="body">Seedream：去遮挡、转正、补全</text><text x="22" y="110" class="body">DSH + sand3d：命名部件 / PBR</text><text x="22" y="136" class="body">MASt3R + Umeyama 优化位姿</text><text x="22" y="162" class="body">平面画作可叠加可审计参考纹理</text><text x="22" y="207" class="small">源码 · GLB · catalog · 对齐记录</text></g>
+  <path d="M1358 313 H1384" class="arrow"/>
+  <g transform="translate(1388 194)"><rect width="300" height="238" rx="16" fill="#fff" stroke="#e2e8f0" filter="url(#shadow)"/><rect width="300" height="52" rx="16" fill="#059669"/><rect y="30" width="300" height="22" fill="#059669"/><text x="20" y="33" class="cardTitle">5  支撑、贴墙与房间组装</text><text x="22" y="84" class="body">重力扶正、地面与墙面约束</text><text x="22" y="110" class="body">sand3d 真实顶部支撑面落位</text><text x="22" y="136" class="body">门窗嵌墙并生成真实洞口</text><text x="22" y="162" class="body">显式对象根节点，导出 Y-up GLB</text><text x="22" y="207" class="small">final_scene.glb · 支撑 / 结构报告</text></g>
+
+  <path d="M1538 432 V458 H262 V478" class="arrow"/>
+  <rect x="60" y="482" width="420" height="96" rx="15" fill="#eff6ff" stroke="#93c5fd"/>
+  <text x="84" y="514" class="section">可选 MoGe-3 米制校准</text>
+  <text x="84" y="540" class="body">统一缩放场景、点云、深度与相机平移</text>
+  <text x="84" y="563" class="small">得到全局估计倍率；不等于现场实测</text>
+  <path d="M482 530 H516" class="arrow"/>
+
+  <rect x="520" y="458" width="1140" height="342" rx="18" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <rect x="520" y="458" width="1140" height="48" rx="18" fill="#334155"/><rect x="520" y="484" width="1140" height="22" fill="#334155"/>
+  <text x="544" y="489" class="cardTitle">可选后处理：Coordinator 驱动的 Agent 优化闭环</text>
+  <text x="1634" y="489" class="small" style="fill:#cbd5e1" text-anchor="end">API 并行 · GPU / 合入串行</text>
+
+  <g transform="translate(546 532)"><rect width="244" height="202" rx="14" fill="#fff" stroke="#c4b5fd"/><text x="18" y="32" class="section">可溯源 scene_state</text><text x="18" y="62" class="body">稳定 UUID / 显式层级</text><text x="18" y="86" class="body">世界变换 / 支撑 / 房间契约</text><text x="18" y="110" class="body">sand3d 源码 / GLB / 纹理哈希</text><text x="18" y="134" class="body">真实帧与 mask 证据</text><text x="18" y="174" class="small">scene_revisions/ · 可回滚</text></g>
+  <path d="M792 633 H818" class="arrow"/>
+  <g transform="translate(822 532)"><rect width="244" height="202" rx="14" fill="#fff" stroke="#7dd3fc"/><text x="18" y="32" class="section">多帧证据 + Critics</text><text x="18" y="62" class="body">完整结构投影到全部输入帧</text><text x="18" y="86" class="body">完整模型框 / 远处正视 / SAM 帧</text><text x="18" y="110" class="body">小分组并行，只读评估</text><text x="18" y="134" class="body">DSH 重试 / 逐对象 JSON 回退</text><text x="18" y="174" class="small">不依赖单张遮挡最佳帧</text></g>
+  <path d="M1068 633 H1094" class="arrow"/>
+  <g transform="translate(1098 532)"><rect width="244" height="202" rx="14" fill="#fff" stroke="#f9a8d4"/><text x="18" y="32" class="section">隔离 Modelers</text><text x="18" y="62" class="body">修改已有 sand3d 程序</text><text x="18" y="86" class="body">保留命名部件与支撑面</text><text x="18" y="110" class="body">形状 / PBR / 参考纹理迭代</text><text x="18" y="134" class="body">超时产物须重新确定性审计</text><text x="18" y="174" class="small">并行构建 · 不直接写最终场景</text></g>
+  <path d="M1344 633 H1370" class="arrow"/>
+  <g transform="translate(1374 532)"><rect width="260" height="202" rx="14" fill="#fff" stroke="#6ee7b7"/><text x="18" y="32" class="section">校验 + 独立 Verifier</text><text x="18" y="62" class="body">bbox / 哈希 / 支撑 / 墙洞 / 玻璃</text><text x="18" y="86" class="body">禁止额外旧节点残留</text><text x="18" y="110" class="body">同帧前后渲染，多帧一致改善</text><text x="18" y="134" class="body">支撑连通组一起接受或回退</text><text x="18" y="174" class="small">接受新 revision，否则保留旧版</text></g>
+  <path d="M1504 736 V770 H944 V738" stroke="#2563eb" stroke-width="2" fill="none" marker-end="url(#arrowBlue)"/>
+  <text x="1224" y="788" class="small" text-anchor="middle">未通过：记录原因并回滚 / 下一轮；通过：原子替换当前 final_scene.glb</text>
+
+  <rect x="60" y="614" width="420" height="186" rx="15" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="84" y="648" class="section">正式输出与验证</text>
+  <text x="84" y="678" class="body">可编辑 final_scene.glb</text><text x="84" y="704" class="body">慢速环绕 · 原相机轨迹 · 输入同轨迹对比</text><text x="84" y="730" class="body">Agent 基线 / 最终环绕对比 · 可选尺度对比</text><text x="84" y="756" class="body">GLB / 支撑 / 门窗报告 + 视频完整解码</text><text x="84" y="782" class="small">Agent 自述与 bbox 合格均不单独算验收</text>
+  <path d="M1374 800 V826 H480 V748" class="arrow"/>
+
+  <text x="60" y="876" class="small">关键原则：mask 提供证据；sand3d 保留资产与支撑契约；Agent 提议必须经过确定性检查和独立视觉复核。</text>
+  <text x="60" y="906" class="small">概览见 docs/system_overview.md · 实现约束见 docs/implementation_details.md</text>
+  <text x="1660" y="906" class="small" text-anchor="end">Vid2Scene · 当前架构</text>
+</svg>

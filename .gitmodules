@@ -1,0 +1,6 @@
+[submodule "mast3r"]
+	path = mast3r
+	url = https://github.com/naver/mast3r.git
+[submodule "MoGe"]
+	path = MoGe
+	url = https://github.com/microsoft/MoGe.git

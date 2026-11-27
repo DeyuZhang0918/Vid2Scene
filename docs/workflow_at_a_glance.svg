@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="400" viewBox="0 0 1800 400" role="img" aria-labelledby="title desc">
+  <title id="title">Vid2Scene 六阶段简明技术流程</title>
+  <desc id="desc">视频输入；VGGT-Omega、SAM3 与 DeepSeek 场景感知；SAM3D、Seedream 5.5、DSH Agent 与 sand3d 物体建模；MASt3R、支撑关系和房间组装；多 Agent 集群优化；GLB 导出与视频验证。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#91A6B5"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-15%" width="120%" height="140%">
+      <feDropShadow dx="0" dy="5" stdDeviation="7" flood-color="#263F53" flood-opacity="0.08"/>
+    </filter>
+    <style>
+      text { font-family: "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif; }
+      .heading { fill: #263E50; font-size: 30px; font-weight: 600; }
+      .number { fill: #526D7E; font-size: 17px; font-weight: 600; text-anchor: middle; }
+      .label { fill: #233B4D; font-size: 24px; font-weight: 600; text-anchor: middle; }
+      .caption { fill: #5B7486; font-size: 17px; text-anchor: middle; }
+      .arrow { stroke: #91A6B5; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="1800" height="400" rx="24" fill="#F8FAFC"/>
+  <text x="70" y="58" class="heading">Vid2Scene：视频重建可编辑 3D 场景的技术流程</text>
+
+  <g filter="url(#shadow)">
+    <rect x="70" y="100" width="240" height="240" rx="20" fill="#E8F3F5" stroke="#B8D7DC"/>
+    <rect x="352" y="100" width="240" height="240" rx="20" fill="#EBF1FA" stroke="#C2D1E5"/>
+    <rect x="634" y="100" width="240" height="240" rx="20" fill="#F1EDF8" stroke="#D2C9E3"/>
+    <rect x="916" y="100" width="240" height="240" rx="20" fill="#F6F1E8" stroke="#DFD2BA"/>
+    <rect x="1198" y="100" width="240" height="240" rx="20" fill="#EDF4E9" stroke="#C8DABF"/>
+    <rect x="1480" y="100" width="240" height="240" rx="20" fill="#E8F2EF" stroke="#BAD5CE"/>
+  </g>
+  <g class="arrow">
+    <path d="M 316 220 H 341"/>
+    <path d="M 598 220 H 623"/>
+    <path d="M 880 220 H 905"/>
+    <path d="M 1162 220 H 1187"/>
+    <path d="M 1444 220 H 1469"/>
+  </g>
+  <g>
+    <circle cx="98" cy="127" r="16" fill="#FFFFFF" fill-opacity="0.85"/>
+    <circle cx="380" cy="127" r="16" fill="#FFFFFF" fill-opacity="0.85"/>
+    <circle cx="662" cy="127" r="16" fill="#FFFFFF" fill-opacity="0.85"/>
+    <circle cx="944" cy="127" r="16" fill="#FFFFFF" fill-opacity="0.85"/>
+    <circle cx="1226" cy="127" r="16" fill="#FFFFFF" fill-opacity="0.85"/>
+    <circle cx="1508" cy="127" r="16" fill="#FFFFFF" fill-opacity="0.85"/>
+    <text x="98" y="133" class="number">1</text>
+    <text x="380" y="133" class="number">2</text>
+    <text x="662" y="133" class="number">3</text>
+    <text x="944" y="133" class="number">4</text>
+    <text x="1226" y="133" class="number">5</text>
+    <text x="1508" y="133" class="number">6</text>
+  </g>
+  <g>
+    <text x="190" y="172" class="label">视频输入</text>
+    <text x="472" y="172" class="label">多视角几何与感知</text>
+    <text x="754" y="172" class="label">生成式物体建模</text>
+    <text x="1036" y="172" class="label">场景对齐与组装</text>
+    <text x="1318" y="172" class="label">多 Agent 集群优化</text>
+    <text x="1600" y="172" class="label">导出与验证</text>
+  </g>
+  <g class="caption">
+    <text x="190" y="215">视频 / 有序图像</text>
+    <text x="190" y="250">多视角帧采样</text>
+    <text x="190" y="285">保留空间覆盖</text>
+
+    <text x="472" y="215">VGGT-Omega：相机与深度</text>
+    <text x="472" y="250">SAM3：分割与跟踪</text>
+    <text x="472" y="285">DeepSeek：类别与关系</text>
+    <text x="472" y="320">跨视角关联与去重</text>
+
+    <text x="754" y="215">SAM3D：完整几何与尺寸</text>
+    <text x="754" y="250">Seedream 5.5：三候选生图</text>
+    <text x="754" y="285">DSH Agent：选图与建模</text>
+    <text x="754" y="320">sand3d：可编辑命名部件</text>
+
+    <text x="1036" y="215">MASt3R：位姿对齐</text>
+    <text x="1036" y="250">组件图：支撑 / 附着</text>
+    <text x="1036" y="285">房间壳：地板 / 墙壁 / 门窗</text>
+    <text x="1036" y="320">MoGe-3：可选尺度校准</text>
+
+    <text x="1318" y="215">Coordinator：任务分发</text>
+    <text x="1318" y="250">Critic / Planner / Modeler</text>
+    <text x="1318" y="285">Verifier + 几何 / 物理检查</text>
+    <text x="1318" y="320">Revision：接受或回滚</text>
+
+    <text x="1600" y="215">GLB 可编辑场景</text>
+    <text x="1600" y="250">环绕 / 原轨迹渲染</text>
+    <text x="1600" y="285">真实视频同轨迹对比</text>
+  </g>
+</svg>

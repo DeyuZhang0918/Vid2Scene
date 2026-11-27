@@ -1,0 +1,24 @@
+# 环境与密钥
+.env
+
+# 论文 PDF（仅本地参考，不入库）
+2604.10789v1.pdf
+
+# 模型权重（软链到外部目录，大文件不入库）
+models/
+
+# 运行产物（仅保留 outputs 下的 Python 工具脚本）
+outputs/*
+!outputs/*.py
+
+# 下载的输入视频与本地清单
+inputs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+*.egg-info/
+build/
+dist/
