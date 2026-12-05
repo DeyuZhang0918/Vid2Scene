@@ -46,16 +46,18 @@ def attach_structure_candidates(generated, grouped):
     return generated
 
 
-def _resolve_structure_wall(info, wall_height):
+def _resolve_structure_wall(info, wall_height, wall_segments=None):
     candidate = info["structure_candidate"]
-    specs = build_wall_specs(candidate["room_bounds"], wall_height)
+    specs = build_wall_specs(candidate["room_bounds"], wall_height, wall_segments)
     center_local = _local_center(info["original_mesh"])
     transform = np.asarray(info["T"], dtype=np.float64)
     center = transform[:3, :3] @ center_local + transform[:3, 3]
-    distances = {
-        wall_id: abs(float((center - spec["origin"]) @ spec["inward"]))
-        for wall_id, spec in specs.items()
-    }
+    distances = {}
+    for wall_id, spec in specs.items():
+        normal_distance = float((center - spec["origin"]) @ spec["inward"])
+        u = float(center @ spec["tangent"])
+        beyond_span = u - float(np.clip(u, *spec["u_bounds"])) if wall_segments is not None else 0.
+        distances[wall_id] = float(np.hypot(normal_distance, beyond_span))
     ray_wall_id = candidate["wall_id"]
     nearest = min(distances, key=distances.get)
     reassignment = None
@@ -76,10 +78,10 @@ def _resolve_structure_wall(info, wall_height):
 
 
 def deduplicate_structure_assets(generated, masks, frame_ids, enabled=True,
-                                 wall_height=2.8):
+                                 wall_height=2.8, wall_segments=None):
     for category_instances in generated.values():
         for info in category_instances:
-            _resolve_structure_wall(info, wall_height)
+            _resolve_structure_wall(info, wall_height, wall_segments)
     config = MeshDedupConfig(aabb_overlap_min=0.20, nn_fraction_min=0.75)
     instance_groups = {
         category: [info["structure_candidate"]["wall_id"] for info in items]
@@ -132,8 +134,8 @@ def _local_center(mesh):
     return np.asarray(mesh.bounds, dtype=np.float64).mean(axis=0)
 
 
-def _wall_placement(info, wall_height):
-    candidate, wall_reassignment = _resolve_structure_wall(info, wall_height)
+def _wall_placement(info, wall_height, wall_segments=None):
+    candidate, wall_reassignment = _resolve_structure_wall(info, wall_height, wall_segments)
     wall_reassignment = wall_reassignment or candidate.get("wall_reassignment")
     wall = candidate["wall_spec"]
     mesh = info["original_mesh"]
@@ -153,8 +155,9 @@ def _wall_placement(info, wall_height):
     oriented = np.asarray(mesh.vertices, dtype=np.float64) @ linear.T
     lower = oriented.min(axis=0)
     upper = oriented.max(axis=0)
-    width = float(upper[0] - lower[0])
-    depth = float(upper[1] - lower[1])
+    axis = wall["axis"]
+    width = float(upper[1 - axis] - lower[1 - axis])
+    depth = float(upper[axis] - lower[axis])
     height = float(upper[2] - lower[2])
     if min(width, depth, height) <= 1e-8:
         raise ValueError("Degenerate wall-oriented SAM3D structure")
@@ -218,14 +221,14 @@ def _wall_placement(info, wall_height):
     return transform, rect, refinement
 
 
-def constrain_structure_assets(generated, wall_height):
+def constrain_structure_assets(generated, wall_height, wall_segments=None):
     accepted = []
     rejected = []
     for category in STRUCTURE_CATEGORIES:
         for info in generated.get(category, []):
             candidate = info["structure_candidate"]
             try:
-                transform, rect, refinement = _wall_placement(info, wall_height)
+                transform, rect, refinement = _wall_placement(info, wall_height, wall_segments)
             except (ValueError, FloatingPointError) as error:
                 rejected.append({
                     "source_track_ids": candidate["source_track_ids"],
@@ -233,7 +236,7 @@ def constrain_structure_assets(generated, wall_height):
                     "reason": str(error),
                 })
                 continue
-            instance = dict(candidate)
+            instance = dict(info["structure_candidate"])
             instance.update({
                 "original_mesh": info["original_mesh"],
                 "T": transform,
@@ -246,9 +249,10 @@ def constrain_structure_assets(generated, wall_height):
                 },
             })
             accepted.append(instance)
+    wall_order = WALL_ORDER if wall_segments is None else tuple(wall["id"] for wall in wall_segments)
     accepted.sort(key=lambda item: (
         STRUCTURE_CATEGORIES.index(item["category"]),
-        WALL_ORDER.index(item["wall_id"]),
+        wall_order.index(item["wall_id"]),
         (item["rect"][0] + item["rect"][1]) * 0.5,
     ))
     counters = {category: 0 for category in STRUCTURE_CATEGORIES}

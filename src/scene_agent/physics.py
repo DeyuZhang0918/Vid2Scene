@@ -12,6 +12,12 @@ import itertools
 import numpy as np
 import trimesh
 
+from src.physical_contacts import proximity_query_batches
+from src.room_structure_generation import room_wall_specs
+
+
+PHYSICS_SCHEMA_VERSION = 2
+
 
 @dataclass
 class PhysicsConfig:
@@ -39,6 +45,24 @@ def _collision_proxy(mesh):
 
 def _seed(label):
     return int.from_bytes(hashlib.sha256(label.encode("utf-8")).digest()[:4], "little")
+
+
+def _sampling_mesh(mesh):
+    """Order vertices and triangles by their geometry before drawing seeded samples."""
+    vertices = np.asarray(mesh.vertices)
+    # Use a 0.1 mm grid for ordering to absorb GLB round-off. Sample the original coordinates.
+    rounded = np.round(vertices, decimals=4)
+    order = np.lexsort((*vertices[:, ::-1].T, *rounded[:, ::-1].T))
+    vertices = vertices[order]
+    # Coincident corners on different parts must have the same rank.
+    unique = np.r_[True, np.any(vertices[1:] != vertices[:-1], axis=1)]
+    rank = np.empty(len(order), dtype=np.int64)
+    rank[order] = np.cumsum(unique) - 1
+    # Normalize each triangle's corner order as well as the order across triangles.
+    # This mesh is for sampling only. The signed-distance queries retain the original winding.
+    faces = np.sort(rank[mesh.faces], axis=1)
+    faces = faces[np.lexsort(faces[:, ::-1].T)]
+    return trimesh.Trimesh(vertices=vertices[unique], faces=faces, process=False)
 
 
 def _samples(mesh, label, config, include_vertices=False):
@@ -114,29 +138,40 @@ def _support_contact_mask(points, target_record, config):
     return near_xy & (np.abs(points[:, 2] - plane_z) <= config.support_contact_height)
 
 
+def _part_depth(part, points, closed):
+    depths = []
+    for batch in proximity_query_batches(part, points):
+        if closed:
+            depth = trimesh.proximity.signed_distance(part, batch)
+        else:
+            _, distance, _ = trimesh.proximity.closest_point(part, batch)
+            depth = np.where(part.contains(batch), distance, -distance)
+        depths.append(depth)
+    return np.concatenate(depths)
+
+
 def _depth_in_parts(points, parts):
-    """Maximum depth in any disjoint solid part; positive means inside."""
+    """Maximum penetration depth, with queries limited to each part's bounds."""
     best = np.full(len(points), -np.inf)
     methods = []
     reliable = True
     limitations = []
     for part in parts:
         try:
-            if part.is_watertight and part.is_winding_consistent and len(part.faces):
-                depth = trimesh.proximity.signed_distance(part, points)
-                methods.append("sdf")
-            else:
-                _, distance, _ = trimesh.proximity.closest_point(part, points)
-                inside = part.contains(points)
-                depth = np.where(inside, distance, -distance)
-                methods.append("nearest_surface_ray_parity_open_mesh")
+            closed = part.is_watertight and part.is_winding_consistent and len(part.faces) > 0
+            lower, upper = part.bounds
+            inside_bounds = np.all((points >= lower) & (points <= upper), axis=1)
+            if inside_bounds.any():
+                depth = _part_depth(part, points[inside_bounds], closed)
+                best[inside_bounds] = np.maximum(best[inside_bounds], depth)
+            methods.append("sdf" if closed else "nearest_surface_ray_parity_open_mesh")
+            if not closed:
                 reliable = False
                 limitations.append("Open/inconsistent proxy: inside and depth use estimated ray parity.")
-            best = np.maximum(best, np.asarray(depth, dtype=np.float64))
         except Exception as error:
             limitations.append(f"Distance query failed: {error!r}")
             reliable = False
-    if not np.isfinite(best).any():
+    if not methods:
         return best, "unavailable", False, limitations
     method = "sdf" if methods and all(value == "sdf" for value in methods) else "hybrid_open_mesh_estimate"
     return best, method, reliable, limitations
@@ -164,7 +199,7 @@ def _geometry(instance_id, record, actual_nodes, config):
             parts.append(proxy)
     if not parts:
         raise ValueError(f"No nonempty world mesh for {instance_id}")
-    mesh = trimesh.util.concatenate(parts)
+    mesh = _sampling_mesh(trimesh.util.concatenate(parts))
     points, weight = _samples(mesh, instance_id, config)
     room_points, _ = _samples(mesh, instance_id + ":room", config, include_vertices=True)
     return {
@@ -244,33 +279,47 @@ def _room_check(instance_id, record, geometry, room, config):
     points = geometry["room_points"]
     depth = np.zeros(len(points))
     labels = np.full(len(points), "", dtype=object)
-    for axis, name in ((0, "x"), (1, "y")):
-        for side, values in (("min", bounds[0, axis] - points[:, axis]), ("max", points[:, axis] - bounds[1, axis])):
-            update = values > depth
-            depth[update] = values[update]
-            labels[update] = f"{name}_{side}"
+    boundary_depths = {}
+    layout = room.get("footprint_xy")
+    if layout:
+        outside = ~_inside_polygon(points[:, :2], layout)
+        distance = np.full(len(points), np.inf)
+        for segment in room["wall_segments"]:
+            endpoints = np.asarray([segment["start"], segment["end"]])
+            near = _point_segment_distance(points[:, :2], [endpoints])
+            update = outside & (near < distance)
+            distance[update] = near[update]
+            labels[update] = segment["id"]
+        depth[outside] = distance[outside]
+    else:
+        for axis, name in ((0, "x"), (1, "y")):
+            for side, values in (("min", bounds[0, axis] - points[:, axis]), ("max", points[:, axis] - bounds[1, axis])):
+                boundary_depths[f"{name}_{side}"] = values
+                update = values > depth
+                depth[update] = values[update]
+                labels[update] = f"{name}_{side}"
+    structure = record.get("structure") or {}
+    wall_id = structure.get("wall_id")
+    wall = room_wall_specs(room).get(wall_id) if record.get("kind") == "structure" else None
+    if wall is not None:
+        thickness = float(room.get("wall_thickness") or 0.0)
+        projection = (structure.get("projection_correction") or {}).get("interior_projection", 0.15)
+        normal = (points - wall["origin"]) @ wall["inward"]
+        tangent = points[:, 1 - wall["axis"]]
+        allowed = ((normal >= -thickness - config.room_tolerance)
+                   & (normal <= float(projection) + config.room_tolerance)
+                   & (tangent >= wall["span"][0] - config.room_tolerance)
+                   & (tangent <= wall["span"][1] + config.room_tolerance))
+        depth[(labels == wall_id) & allowed] = 0.0
+        if wall_id in boundary_depths:
+            boundary_depths[wall_id] = np.where(allowed, 0.0, boundary_depths[wall_id])
+    if layout:
+        boundary_depths.update({str(label): depth[labels == label] for label in np.unique(labels) if label})
     for side, values in (("floor", -points[:, 2]), ("ceiling", points[:, 2] - height)):
+        boundary_depths[side] = values
         update = values > depth
         depth[update] = values[update]
         labels[update] = side
-    structure = record.get("structure") or {}
-    wall_id = structure.get("wall_id")
-    if record.get("kind") == "structure" and wall_id in {"x_min", "x_max", "y_min", "y_max"}:
-        axis = 0 if wall_id.startswith("x_") else 1
-        side = "min" if wall_id.endswith("min") else "max"
-        wall_position = bounds[0 if side == "min" else 1, axis]
-        thickness = float(room.get("wall_thickness") or 0.0)
-        projection = (structure.get("projection_correction") or {}).get("interior_projection", 0.15)
-        if side == "min":
-            allowed = (points[:, axis] >= wall_position - thickness - config.room_tolerance) & (
-                points[:, axis] <= wall_position + float(projection) + config.room_tolerance
-            )
-        else:
-            allowed = (points[:, axis] <= wall_position + thickness + config.room_tolerance) & (
-                points[:, axis] >= wall_position - float(projection) - config.room_tolerance
-            )
-        normal_label = f"{'x' if axis == 0 else 'y'}_{side}"
-        depth[(labels == normal_label) & allowed] = 0.0
     indices = np.where(depth > config.room_tolerance)[0]
     if not len(indices):
         return None
@@ -278,6 +327,8 @@ def _room_check(instance_id, record, geometry, room, config):
     return {
         "code": "physics_room_violation", "instance_id": instance_id,
         "other_instance_id": None, "max_depth": float(np.max(depth[indices])),
+        "boundary_depths": {side: float(values.max()) for side, values in boundary_depths.items()
+                            if len(values) and values.max() > config.room_tolerance},
         "penetrating_surface_area": None,
         "severity": "error" if significant else "warning",
         "blocking": bool(significant), "method": "world_surface_and_vertex_samples",
@@ -287,7 +338,7 @@ def _room_check(instance_id, record, geometry, room, config):
              "boundary": str(labels[index])}
             for index in indices[np.argsort(depth[indices])[-config.max_witnesses:][::-1]]
         ],
-        "limitations": ["AABB room estimates may be wrong; a violation alone does not choose wall/size/transform repair."],
+        "limitations": ["Room boundary estimates require captured evidence for geometry or object corrections."],
     }
 
 
@@ -295,7 +346,7 @@ def analyze_scene_physics(state, actual_nodes, config=None):
     """Analyze actual Z-up world meshes; returned content is JSON serializable."""
     config = config or PhysicsConfig()
     report = {
-        "schema_version": 1, "coordinate_system": "internal_z_up",
+        "schema_version": PHYSICS_SCHEMA_VERSION, "coordinate_system": "internal_z_up",
         "length_unit": state.get("length_unit"), "config": asdict(config),
         "status": "completed", "objects": {}, "pair_checks": [], "issues": [],
         "limitations": [], "failures": [],
@@ -365,21 +416,71 @@ def analyze_scene_physics(state, actual_nodes, config=None):
 
 
 def physics_issue_key(issue):
-    return issue.get("code"), issue.get("instance_id"), issue.get("other_instance_id")
+    ids = tuple(sorted(value for value in (issue.get("instance_id"), issue.get("other_instance_id")) if value))
+    return issue.get("code"), ids
 
 
-def physics_regressions(current, parent):
+def _boundary_depths(issue):
+    if "boundary_depths" in issue:
+        return issue["boundary_depths"]
+    depths = {}
+    for witness in issue.get("witnesses") or []:
+        side = witness.get("boundary")
+        if side:
+            depths[side] = max(depths.get(side, 0.0), float(witness["depth"]))
+    return depths
+
+
+def compare_physics(current, parent):
+    """Compare the same pair/boundary with the parent, including residual violations."""
+    previous = {physics_issue_key(issue): issue for issue in (parent or {}).get("issues") or []}
+    latest = {physics_issue_key(issue): issue for issue in (current or {}).get("issues") or []}
+    comparisons = []
+    for key in dict.fromkeys([*latest, *previous]):
+        old, new = previous.get(key), latest.get(key)
+        depth_before = float((old or {}).get("max_depth") or 0.0)
+        depth_after = float((new or {}).get("max_depth") or 0.0)
+        area_before = (old or {}).get("penetrating_surface_area")
+        area_after = (new or {}).get("penetrating_surface_area")
+        depth_delta = depth_after - depth_before
+        area_delta = area_after - area_before if area_before is not None and area_after is not None else 0.0
+        area_tolerance = max(0.01, 0.15 * (area_before or 0.0))
+        before_boundaries = _boundary_depths(old or {})
+        after_boundaries = _boundary_depths(new or {})
+        worse_boundaries = sorted(
+            side for side, depth in after_boundaries.items()
+            if depth >= PhysicsConfig.room_significant_violation
+            and depth > before_boundaries.get(side, 0.0) + 0.01
+        ) if before_boundaries else []
+        if new is None:
+            status = "resolved"
+        elif new.get("blocking") and (
+            not (old or {}).get("blocking") or depth_delta > 0.01
+            or area_delta > area_tolerance or worse_boundaries
+        ):
+            status = "blocking_regression"
+        elif old is None or (old.get("blocking") and new.get("closed_mesh_sdf") is False):
+            status = "estimate_requires_review"
+        elif depth_delta < -0.01 or (area_delta < -area_tolerance and depth_delta <= 0.01):
+            status = "improved"
+        else:
+            status = "inherited"
+        comparisons.append({
+            "status": status, "before": old, "after": new, "depth_delta": depth_delta,
+            "penetrating_area_delta": area_delta if area_before is not None and area_after is not None else None,
+            "worse_boundaries": worse_boundaries,
+        })
+    return comparisons
+
+
+def physics_regressions(current, parent, comparisons=None):
     """Only new/worse high-confidence issues block; inherited issues stay visible."""
-    previous = {
-        physics_issue_key(issue): issue for issue in (parent or {}).get("issues") or []
-    }
-    regressions = []
-    for issue in (current or {}).get("issues") or []:
-        if not issue.get("blocking"):
-            continue
-        old = previous.get(physics_issue_key(issue))
-        if old is None or float(issue.get("max_depth") or 0.0) > float(old.get("max_depth") or 0.0) + 0.01:
-            regressions.append(issue)
+    if comparisons is None:
+        comparisons = compare_physics(current, parent)
+    regressions = [
+        {**change["after"], "worse_boundaries": change["worse_boundaries"]}
+        for change in comparisons if change["status"] == "blocking_regression"
+    ]
     for failure in (current or {}).get("failures") or []:
         regressions.append({**failure, "code": "physics_query_failed", "blocking": True})
     return regressions

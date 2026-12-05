@@ -202,14 +202,30 @@ def _wall_inward_normal(axis_index, side):
     return normal
 
 
-def _orient_to_wall(object_info, floor_bounds, distance_tolerance):
+def _orient_to_wall(object_info, floor_bounds, distance_tolerance, wall_segments=None):
     """Orient local +Z to the wall inward normal and local +Y to world +Z."""
     transform = np.asarray(object_info['T'], dtype=np.float64).copy()
     basis, _ = _similarity_basis(transform)
     tilt_before = float(np.degrees(np.arccos(np.clip(basis[2, 1], -1.0, 1.0))))
-    distance, axis, side, wall_position, axis_index = _select_perimeter_wall(
-        transform[:3, 3], floor_bounds
-    )
+    wall_id = None
+    tangent_offset = np.zeros(3)
+    if wall_segments is None:
+        distance, axis, side, wall_position, axis_index = _select_perimeter_wall(transform[:3, 3], floor_bounds)
+    else:
+        center = transform[:2, 3]
+        choices = []
+        for wall in wall_segments:
+            wall_axis = int(np.argmax(np.abs(wall['inward'])))
+            other = 1 - wall_axis
+            span = sorted((wall['start'][other], wall['end'][other]))
+            position = float(wall['start'][wall_axis])
+            gap = float(np.hypot(center[wall_axis] - position, center[other] - np.clip(center[other], *span)))
+            choices.append((gap, wall_axis, wall, span))
+        distance, axis_index, wall, span = min(choices, key=lambda value: value[0])
+        axis = 'xy'[axis_index]
+        side = 'min' if wall['inward'][axis_index] > 0 else 'max'
+        wall_position = float(wall['start'][axis_index])
+        wall_id = wall['id']
     record = {
         'orientation_applied': False,
         'up_tilt_before_deg': round(tilt_before, 4),
@@ -229,6 +245,18 @@ def _orient_to_wall(object_info, floor_bounds, distance_tolerance):
     inward = _wall_inward_normal(axis_index, side)
     desired = np.column_stack([np.cross(WORLD_UP, inward), WORLD_UP, inward])
     updated, delta = _apply_desired_basis(transform, desired)
+    if wall_id is not None:
+        tangent = 1 - axis_index
+        vertices = trimesh.transformations.transform_points(object_info['original_mesh'].vertices, updated)
+        lo, hi = vertices[:, tangent].min(), vertices[:, tangent].max()
+        lower_shift, upper_shift = span[0] - lo, span[1] - hi
+        if lower_shift > upper_shift or abs(np.clip(0., lower_shift, upper_shift)) > distance_tolerance:
+            record['skip_reason'] = 'object does not fit the finite wall segment within snap tolerance'
+            object_info['orientation_refinement'] = record
+            return object_info
+        tangent_offset[tangent] = np.clip(0., lower_shift, upper_shift)
+        updated[:3, 3] += tangent_offset
+        record.update(wall_id=wall_id, wall_tangent_shift_m=float(tangent_offset[tangent]))
     object_info['T'] = updated
     record.update({
         'orientation_applied': True,
@@ -251,7 +279,7 @@ def _keep_above_floor(object_info, record):
 
 
 def refine_embedded_in_wall_object(object_info, floor_bounds, camera_pos=None,
-                                   distance_tolerance=1.0):
+                                   distance_tolerance=1.0, wall_segments=None):
     """Orient an embedded-in-wall object, then snap its centre to the wall plane.
 
     ``camera_pos`` is accepted for backwards compatibility; the wall side is
@@ -260,7 +288,7 @@ def refine_embedded_in_wall_object(object_info, floor_bounds, camera_pos=None,
     """
     if distance_tolerance < 0:
         raise ValueError('Wall snap distance tolerance must be nonnegative')
-    object_info = _orient_to_wall(object_info, floor_bounds, distance_tolerance)
+    object_info = _orient_to_wall(object_info, floor_bounds, distance_tolerance, wall_segments)
     record = object_info['orientation_refinement']
     if record.get('orientation_applied'):
         axis_index = record['wall_axis_index']
@@ -279,7 +307,7 @@ def refine_embedded_in_wall_object(object_info, floor_bounds, camera_pos=None,
 
 
 def refine_attached_to_wall_object(object_info, floor_bounds, camera_pos=None,
-                                   distance_tolerance=1.0):
+                                   distance_tolerance=1.0, wall_segments=None):
     """Orient an attached-to-wall object, then snap its back face to the wall plane.
 
     ``camera_pos`` is accepted for backwards compatibility; the wall side is
@@ -287,7 +315,7 @@ def refine_attached_to_wall_object(object_info, floor_bounds, camera_pos=None,
     """
     if distance_tolerance < 0:
         raise ValueError('Wall snap distance tolerance must be nonnegative')
-    object_info = _orient_to_wall(object_info, floor_bounds, distance_tolerance)
+    object_info = _orient_to_wall(object_info, floor_bounds, distance_tolerance, wall_segments)
     record = object_info['orientation_refinement']
     if record.get('orientation_applied'):
         axis_index = record['wall_axis_index']

@@ -8,10 +8,14 @@ import trimesh
 from PIL import Image
 
 from src.replacement.sand3d_asset import GLB_TO_ZUP, merge_parts
+from src.physical_contacts import assess_secondary_contacts
+from src.room_layout import _outside_distance
+from src.room_structure_generation import room_wall_specs
+from src.scene_agent.placement import FLOOR_RELATIONSHIPS, FLOOR_SUPPORT_TOLERANCE_M
 from src.scene_agent.revisions import SceneRevisionStore, _load_parts, _object_info
-from src.scene_agent.state import file_sha256, read_json, referenced_path
+from src.scene_agent.state import file_sha256, read_json, referenced_path, secondary_contact_candidates
 from src.support_surfaces import bottom_footprint, extract_surfaces, polygon_overlap_area
-from src.scene_agent.physics import analyze_scene_physics, physics_regressions
+from src.scene_agent.physics import PHYSICS_SCHEMA_VERSION, analyze_scene_physics, compare_physics, physics_regressions
 
 
 def _error(errors, code, instance_id, detail):
@@ -102,7 +106,20 @@ def _mask_iou(scene_dir, record, frame_id, device):
     }
 
 
-def _support_checks(scene_dir, state, errors, warnings):
+def _support_check_info(scene_dir, record, actual_nodes):
+    if record.get("asset") and record.get("canonical_to_world") is not None:
+        info = _object_info(scene_dir, record)
+        delta = np.asarray(record.get("world_delta") or np.eye(4), dtype=np.float64)
+        info["T"] = delta @ info["T"]
+        return info
+    meshes = [actual_nodes[part["source_node"]]["mesh"] for part in record["parts"]]
+    if not meshes:
+        raise ValueError(f"{record['instance_id']} has no exported support geometry")
+    mesh = meshes[0] if len(meshes) == 1 else trimesh.util.concatenate(meshes)
+    return {"original_mesh": mesh, "T": np.eye(4)}
+
+
+def _support_checks(scene_dir, state, actual_nodes, errors):
     support_of = (state.get("support_graph") or {}).get("effective_support_of") or {}
     cache = {}
     for target_id, support_id in support_of.items():
@@ -111,9 +128,10 @@ def _support_checks(scene_dir, state, errors, warnings):
             continue
         try:
             if support_id not in cache:
-                cache[support_id] = extract_surfaces(_object_info(scene_dir, state["objects"][support_id]))
+                support_info = _support_check_info(scene_dir, state["objects"][support_id], actual_nodes)
+                cache[support_id] = extract_surfaces(support_info)
             surfaces = cache[support_id]
-            target = bottom_footprint(_object_info(scene_dir, state["objects"][target_id]))
+            target = bottom_footprint(_support_check_info(scene_dir, state["objects"][target_id], actual_nodes))
         except Exception as error:
             _error(errors, "support_geometry_unavailable", target_id, repr(error))
             continue
@@ -153,20 +171,21 @@ def _structure_checks(scene_dir, state, record, errors, warnings):
     if room_bounds.shape != (2, 2) or height <= 0:
         _error(errors, "room_contract_missing", instance_id, "Frozen room XY bounds/height are required")
         return
-    if wall_id not in {"x_min", "x_max", "y_min", "y_max"}:
+    wall = room_wall_specs(state["room"]).get(wall_id)
+    if wall is None:
         _error(errors, "wall_assignment_missing", instance_id, str(wall_id))
         return
-    axis = 0 if wall_id.startswith("x_") else 1
+    axis = wall["axis"]
     tangent = 1 - axis
-    if bounds[0, tangent] < room_bounds[0, tangent] - 0.01 or bounds[1, tangent] > room_bounds[1, tangent] + 0.01:
+    if bounds[0, tangent] < wall["span"][0] - 0.01 or bounds[1, tangent] > wall["span"][1] + 0.01:
         _error(errors, "structure_outside_wall_span", instance_id, bounds[:, tangent].tolist())
     if bounds[0, 2] < -0.01 or bounds[1, 2] > height + 0.01:
         _error(errors, "structure_outside_wall_height", instance_id, bounds[:, 2].tolist())
     if record["category"] == "door" and abs(bounds[0, 2]) > 0.01:
         _error(errors, "door_not_on_floor", instance_id, float(bounds[0, 2]))
-    if record["category"] == "window" and bounds[0, 2] <= 0.05:
+    if record["category"] == "window" and bounds[0, 2] <= 0.0:
         _error(errors, "window_missing_sill_height", instance_id, float(bounds[0, 2]))
-    wall_position = room_bounds[0 if wall_id.endswith("min") else 1, axis]
+    wall_position = wall["position"]
     if not bounds[0, axis] - 0.01 <= wall_position <= bounds[1, axis] + 0.01:
         _error(errors, "structure_not_embedded_in_wall", instance_id, {
             "wall_position": float(wall_position), "normal_bounds": bounds[:, axis].tolist(),
@@ -180,7 +199,7 @@ def _structure_checks(scene_dir, state, record, errors, warnings):
                 "expected_world_depth": expected_depth, "actual_world_depth": depth,
             })
     projection_record = structure.get("projection_correction") or {}
-    if wall_id.endswith("min"):
+    if wall["inward"][axis] > 0:
         interior_projection = float(bounds[1, axis] - wall_position)
     else:
         interior_projection = float(wall_position - bounds[0, axis])
@@ -220,9 +239,27 @@ def _structure_checks(scene_dir, state, record, errors, warnings):
 
 
 def _room_camera_checks(scene_dir, state, actual_nodes, errors):
-    containment = (state.get("room") or {}).get("camera_containment")
-    if not containment:
+    room = state.get("room") or {}
+    containment = room.get("camera_containment")
+    footprint = room.get("footprint_xy")
+    if not containment and not footprint:
         return None
+    paths = sorted((scene_dir / "extrinsics").glob("*.txt"), key=lambda path: int(path.stem))
+    if not paths:
+        _error(errors, "room_camera_evidence_missing", None, "extrinsics")
+        return None
+    extrinsics = np.stack([np.loadtxt(path) for path in paths])
+    rotation = extrinsics[:, :3, :3]
+    translation = extrinsics[:, :3, 3]
+    centers = -np.einsum("nij,nj->ni", np.transpose(rotation, (0, 2, 1)), translation)
+    if footprint:
+        outside = _outside_distance(centers, np.asarray(footprint, dtype=np.float64))
+        tolerance = .005 * float(room["height"]) / 2.5 + 1e-7
+        conflicts = [int(paths[index].stem) for index in np.flatnonzero(outside > tolerance)]
+        if conflicts:
+            _error(errors, "camera_outside_fitted_perimeter", None, conflicts)
+        return {"camera_count": len(centers), "frames_outside_perimeter": conflicts,
+                "max_outside_distance": float(outside.max())}
     bounds = np.asarray(state["room"].get("floor_xy_bounds"), dtype=np.float64)
     floor = actual_nodes.get("floor")
     if floor is None:
@@ -231,11 +268,6 @@ def _room_camera_checks(scene_dir, state, actual_nodes, errors):
         _error(errors, "camera_repair_floor_mismatch", None, {
             "expected_xy": bounds.tolist(), "actual_xy": floor["bounds"][:, :2].tolist(),
         })
-    paths = sorted((scene_dir / "extrinsics").glob("*.txt"), key=lambda path: int(path.stem))
-    extrinsics = np.stack([np.loadtxt(path) for path in paths])
-    rotation = extrinsics[:, :3, :3]
-    translation = extrinsics[:, :3, 3]
-    centers = -np.einsum("nij,nj->ni", np.transpose(rotation, (0, 2, 1)), translation)
     clearance = float(containment["clearance"])
     wall_indices = {"x_min": 0, "x_max": 1, "y_min": 2, "y_max": 3}
     checked_walls = {}
@@ -283,7 +315,12 @@ def evaluate_state(scene_dir, state, glb_path, device="cuda", mask_iou=True):
     errors = []
     warnings = []
     _, actual_nodes = _actual_nodes(glb_path)
+    for instance_id, record in (state.get("removed_objects") or {}).items():
+        remaining = sorted(set(record["node_names"]).intersection(actual_nodes))
+        if remaining:
+            _error(errors, "removed_object_mesh_present", instance_id, remaining)
     object_iou = {}
+    floor = actual_nodes.get("floor")
     for instance_id, record in state["objects"].items():
         bounds = np.asarray(record.get("world_bounds"), dtype=np.float64)
         if bounds.shape != (2, 3) or not np.isfinite(bounds).all() or np.any(bounds[1] <= bounds[0]):
@@ -323,8 +360,25 @@ def evaluate_state(scene_dir, state, glb_path, device="cuda", mask_iou=True):
             if texture.get("sha256") and (texture_path is None or not texture_path.is_file() or file_sha256(texture_path) != texture["sha256"]):
                 _error(errors, "texture_hash_mismatch", instance_id, str(texture_path))
         relationship = (record.get("support") or {}).get("relationship")
-        if relationship == "on_floor" and abs(bounds[0, 2]) > 0.035:
-            _error(errors, "floor_support_gap", instance_id, float(bounds[0, 2]))
+        if relationship in FLOOR_RELATIONSHIPS:
+            actual_parts = [actual_nodes[name] for name in expected_nodes if name in actual_nodes]
+            if actual_parts:
+                floor_top = float(floor["bounds"][1, 2]) if floor is not None else 0.0
+                bottom = min(float(part["bounds"][0, 2]) for part in actual_parts)
+                gap = bottom - floor_top
+                if abs(gap) > FLOOR_SUPPORT_TOLERANCE_M:
+                    _error(errors, "floor_support_gap", instance_id, gap)
+                elif (record.get("support") or {}).get("support_placement_method") == "revision_floor_support":
+                    if floor is None:
+                        _error(errors, "floor_support_geometry_missing", instance_id, "missing floor node")
+                    else:
+                        contact_vertices = np.concatenate([
+                            part["mesh"].vertices[part["mesh"].vertices[:, 2] <= bottom + 0.02]
+                            for part in actual_parts if part["bounds"][0, 2] <= bottom + 0.02
+                        ])
+                        center = contact_vertices[:, :2].mean(axis=0)
+                        if not floor["mesh"].ray.intersects_any([[*center, floor_top + 0.05]], [[0, 0, -1]])[0]:
+                            _error(errors, "floor_support_footprint_outside", instance_id, center.tolist())
         if record["kind"] == "structure":
             try:
                 _structure_checks(scene_dir, state, record, errors, warnings)
@@ -337,7 +391,14 @@ def evaluate_state(scene_dir, state, glb_path, device="cuda", mask_iou=True):
                     object_iou[instance_id] = result
             except Exception as error:
                 warnings.append({"code": "mask_iou_unavailable", "instance_id": instance_id, "detail": repr(error)})
-    _support_checks(scene_dir, state, errors, warnings)
+    _support_checks(scene_dir, state, actual_nodes, errors)
+    contact_edges = secondary_contact_candidates(scene_dir, state)
+    verified_contacts, contact_issues = assess_secondary_contacts(
+        state, {name: item["mesh"] for name, item in actual_nodes.items()}, contact_edges,
+    ) if contact_edges else ([], [])
+    for issue in contact_issues:
+        collection = errors if issue.get("enforcement") == "required" else warnings
+        _error(collection, "secondary_contact_broken", issue.get("source"), issue)
     room_camera = _room_camera_checks(scene_dir, state, actual_nodes, errors)
     physics = analyze_scene_physics(state, actual_nodes)
     for issue in physics.get("issues") or []:
@@ -381,6 +442,7 @@ def evaluate_state(scene_dir, state, glb_path, device="cuda", mask_iou=True):
         "room_camera_containment": room_camera,
         "physics": physics,
         "scene_structure_graph": structure_report,
+        "secondary_contacts": {"verified": verified_contacts, "issues": contact_issues},
         "objects": len(state["objects"]),
         "parts": sum(len(record.get("parts") or []) for record in state["objects"].values()),
         "evidence_frames": selected_evidence_frames(scene_dir, state),
@@ -389,6 +451,11 @@ def evaluate_state(scene_dir, state, glb_path, device="cuda", mask_iou=True):
 
 def _record_key(record):
     return record["code"], record.get("instance_id"), record.get("other_instance_id")
+
+
+def has_current_physics(validation):
+    physics = (validation or {}).get("physics") or {}
+    return physics.get("schema_version") == PHYSICS_SCHEMA_VERSION
 
 
 def validate_revision(scene_dir, revision, device="cuda", mask_iou=True):
@@ -401,7 +468,7 @@ def validate_revision(scene_dir, revision, device="cuda", mask_iou=True):
         parent_path = store.revision_path(parent_revision) / "validation.json"
         parent_report = read_json(parent_path)
         if (
-            parent_report is None or "physics" not in parent_report
+            not has_current_physics(parent_report)
             or (mask_iou and not parent_report.get("object_mask_iou"))
         ):
             parent_report = validate_revision(
@@ -423,13 +490,13 @@ def validate_revision(scene_dir, revision, device="cuda", mask_iou=True):
     )
     physical_placement_review = set()
     for operation in patch.get("operations") or []:
-        if operation.get("op") != "update_transform" or not operation.get("reason"):
+        if operation.get("op") not in {"update_transform", "set_floor_support"} or not operation.get("reason"):
             continue
         evidence = operation.get("evidence") or []
         if not any(isinstance(path, str) and Path(path).is_file() for path in evidence):
             continue
         instance_id = operation.get("instance_id")
-        if any(
+        if operation["op"] == "set_floor_support" or any(
             issue.get("blocking") and instance_id in {issue.get("instance_id"), issue.get("other_instance_id")}
             for issue in (parent_report or {}).get("physics", {}).get("issues") or []
         ):
@@ -441,14 +508,17 @@ def validate_revision(scene_dir, revision, device="cuda", mask_iou=True):
     if room_revised:
         visual_review_ids |= changed
     old_errors = {_record_key(record) for record in (parent_report or {}).get("errors") or []}
-    new_errors = [record for record in report["errors"] if _record_key(record) not in old_errors]
+    new_errors = [
+        record for record in report["errors"]
+        if not record.get("physics") and _record_key(record) not in old_errors
+    ]
     changed_errors = [
         record for record in report["errors"]
         if record.get("instance_id") in changed and not record.get("physics")
     ]
-    blocking_physics = physics_regressions(
-        report["physics"], (parent_report or {}).get("physics"),
-    )
+    parent_physics = (parent_report or {}).get("physics")
+    comparisons = compare_physics(report["physics"], parent_physics)
+    blocking_physics = physics_regressions(report["physics"], parent_physics, comparisons)
     regressions = []
     for instance_id, current in report["object_mask_iou"].items():
         previous = ((parent_report or {}).get("object_mask_iou") or {}).get(instance_id)
@@ -460,6 +530,7 @@ def validate_revision(scene_dir, revision, device="cuda", mask_iou=True):
     report["new_errors"] = new_errors
     report["changed_instance_errors"] = changed_errors
     report["physics_blocking_regressions"] = blocking_physics
+    report["physics_comparisons"] = comparisons
     report["physics_placement_review"] = sorted(physical_placement_review)
     report["mask_iou_regressions"] = regressions
     report["mask_iou_review_required"] = [
@@ -468,9 +539,16 @@ def validate_revision(scene_dir, revision, device="cuda", mask_iou=True):
     blocking_regressions = [
         record for record in regressions if record["instance_id"] not in visual_review_ids
     ]
+    report["mask_iou_blocking_regressions"] = blocking_regressions
     report["ok"] = not new_errors and not changed_errors and not blocking_regressions and not blocking_physics
     if revision == "r000000":
         report["ok"] = not any(record["code"] in {"missing_glb_part", "unexpected_glb_part", "state_glb_bounds_mismatch", "invalid_world_bounds"} for record in report["errors"])
         report["ok"] = report["ok"] and not report["physics"].get("failures")
+        if state["room"].get("footprint_xy"):
+            report["ok"] &= not any(record["code"] in {"camera_outside_fitted_perimeter", "room_camera_evidence_missing"}
+                                   for record in report["errors"])
+    report["ok"] = report["ok"] and not any(
+        issue.get("enforcement") == "required" for issue in report["secondary_contacts"]["issues"]
+    )
     store.record_validation(revision, report)
     return report

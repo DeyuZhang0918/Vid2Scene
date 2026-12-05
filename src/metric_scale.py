@@ -650,10 +650,12 @@ def estimate_metric_scale(scene_dir, candidates, masks, inference_dir,
     height_report = _read_json(scene_dir / "room_height_estimate.json", {})
     bounds_report = _read_json(scene_dir / "room_bounds_estimate.json", {})
     bounds = bounds_report.get("final_bounds")
-    if bounds:
+    floor = _read_json(scene_dir / "floor_material.json", {})
+    if floor.get("footprint_xy"):
+        extent = np.ptp(np.asarray(floor["footprint_xy"], dtype=np.float64), axis=0)
+    elif bounds:
         extent = np.asarray(bounds["hi"], dtype=float) - np.asarray(bounds["lo"], dtype=float)
     else:
-        floor = _read_json(scene_dir / "floor_material.json", {})
         extent = np.asarray(floor["xy_bounds"][1]) - np.asarray(floor["xy_bounds"][0])
     report = {
         "status": "estimated" if accepted else "failed",

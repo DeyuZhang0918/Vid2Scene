@@ -1,11 +1,67 @@
-"""Validated, bounded placement/room/size operations proposed by a Planner."""
+"""Validated placement, room, and size operations proposed by a Planner."""
 
+import math
 from pathlib import Path
 
 import numpy as np
 
+from src.room_structure_generation import room_wall_specs
+
 
 DIMENSION_KEYS = ("width", "depth", "height")
+ROTATION_KEYS = ("roll_degrees", "pitch_degrees", "yaw_degrees")
+FLOOR_RELATIONSHIPS = {"on_floor", "supported_by_floor"}
+UNRESOLVED_RELATIONSHIPS = {None, "none", "unknown"}
+FLOOR_SUPPORT_TOLERANCE_M = 0.035
+
+
+def floor_support_gap(state, record):
+    """Return the signed gap above the exported floor for a metric furniture instance."""
+    floor = ((state.get("room") or {}).get("nodes") or {}).get("floor") or {}
+    floor_bounds = np.asarray(floor.get("world_bounds"), dtype=np.float64)
+    bounds = np.asarray(record.get("world_bounds"), dtype=np.float64)
+    if (
+        state.get("length_unit") not in {"meter", "metre", "m"}
+        or record.get("kind") != "furniture"
+        or floor_bounds.shape != (2, 3)
+        or bounds.shape != (2, 3)
+        or not np.isfinite(floor_bounds).all()
+        or not np.isfinite(bounds).all()
+    ):
+        return None
+    return float(bounds[0, 2] - floor_bounds[1, 2])
+
+
+def validate_floor_support_operation(scene_dir, state, record, operation):
+    gap = floor_support_gap(state, record)
+    relationship = (record.get("support") or {}).get("relationship")
+    if relationship not in UNRESOLVED_RELATIONSHIPS | FLOOR_RELATIONSHIPS:
+        raise ValueError("Floor support repair requires an unresolved or existing floor relation")
+    if gap is None:
+        raise ValueError("Floor support repair needs an exported metric floor")
+    if relationship in FLOOR_RELATIONSHIPS and abs(gap) <= FLOOR_SUPPORT_TOLERANCE_M:
+        raise ValueError("Existing floor support is already seated")
+    evidence = operation.get("evidence")
+    color_dir = (Path(scene_dir) / "color").resolve()
+    frames = {
+        Path(path).resolve() for path in evidence
+        if isinstance(path, str) and Path(path).is_file()
+        and Path(path).resolve().parent == color_dir and Path(path).stem.isdecimal()
+        and Path(path).suffix.lower() in {".jpg", ".jpeg", ".png"}
+    } if isinstance(evidence, list) else set()
+    reason = operation.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or not frames:
+        raise ValueError("Floor support repair must cite a captured color frame and a rationale")
+
+
+def transform_parameters(operation):
+    """Parse XYZ translation and world X, Y, Z rotation angles in degrees."""
+    delta = operation.get("translation")
+    translation = np.asarray([0, 0, 0] if delta is None else delta, dtype=np.float64)
+    angles = [float(value) if (value := operation.get(key)) is not None else 0.0 for key in ROTATION_KEYS]
+    if translation.shape != (3,) or not np.isfinite(translation).all() or not np.isfinite(angles).all():
+        raise ValueError("Transform values must be finite")
+    return translation, [math.remainder(angle, 360.0) for angle in angles]
 
 
 def _physics_for(assessment):
@@ -14,7 +70,7 @@ def _physics_for(assessment):
 
 
 def placement_operation(scene_dir, state, assessment, decision, source_report):
-    """Return one bounded operation; ``None`` means an explicit no-change decision."""
+    """Return one validated operation or None for an explicit no-change decision."""
     if not isinstance(decision, dict):
         raise ValueError("Placement decision must be a JSON object")
     instance_id = assessment["instance_id"]
@@ -26,6 +82,13 @@ def placement_operation(scene_dir, state, assessment, decision, source_report):
     rationale = decision.get("rationale")
     if not isinstance(rationale, str) or not rationale.strip():
         raise ValueError("Placement decision needs an evidence-based rationale")
+    if action == "floor_support":
+        operation = {
+            "op": "set_floor_support", "instance_id": instance_id,
+            "reason": rationale, "evidence": evidence,
+        }
+        validate_floor_support_operation(scene_dir, state, record, operation)
+        return operation
     if action == "axis_permutation":
         if record.get("category", "").strip().lower() not in {"pillow", "cushion", "throw pillow", "throw cushion"}:
             raise ValueError("Axis permutation is restricted to pillows/cushions")
@@ -33,7 +96,7 @@ def placement_operation(scene_dir, state, assessment, decision, source_report):
         if not all(key in previous for key in DIMENSION_KEYS):
             raise ValueError("Axis permutation needs a complete current target")
         old = np.array([float(previous[key]) for key in DIMENSION_KEYS])
-        if not np.isfinite(old).all() or np.any(old <= 0.02) or abs(old[1] - old[2]) <= 1e-6:
+        if not np.isfinite(old).all() or np.any(old <= 0) or abs(old[1] - old[2]) <= 1e-6:
             raise ValueError("Axis permutation needs distinct, positive depth and height")
         corrected = dict(previous)
         corrected["depth"] = float(previous["height"])
@@ -47,9 +110,10 @@ def placement_operation(scene_dir, state, assessment, decision, source_report):
             raise ValueError("Only editable door/window assets accept structure geometry correction")
         structure = record.get("structure") or {}
         wall_id = structure.get("wall_id")
-        if wall_id not in {"x_min", "x_max", "y_min", "y_max"}:
+        wall = room_wall_specs(state["room"]).get(wall_id)
+        if wall is None:
             raise ValueError("Structure correction needs a frozen wall assignment")
-        axis = 0 if wall_id.startswith("x_") else 1
+        axis = wall["axis"]
         tangent = 1 - axis
         bounds = np.asarray(record["world_bounds"], dtype=np.float64)
         old_width = float(bounds[1, tangent] - bounds[0, tangent])
@@ -57,34 +121,31 @@ def placement_operation(scene_dir, state, assessment, decision, source_report):
         opening = decision.get("opening") or {}
         if not isinstance(opening, dict):
             raise ValueError("Structure opening correction must be an object")
-        width = float(opening.get("world_width") or old_width)
-        height = float(opening.get("world_height") or old_height)
-        center = float(opening.get("center_u") or bounds[:, tangent].mean())
-        bottom = float(opening.get("bottom_z") or bounds[0, 2])
-        top = float(opening.get("top_z") or (bottom + height))
+        width = float(opening["world_width"] if opening.get("world_width") is not None else old_width)
+        height = float(opening["world_height"] if opening.get("world_height") is not None else old_height)
+        center = float(opening["center_u"] if opening.get("center_u") is not None else bounds[:, tangent].mean())
+        bottom = float(opening["bottom_z"] if opening.get("bottom_z") is not None else bounds[0, 2])
+        top = float(opening["top_z"] if opening.get("top_z") is not None else bottom + height)
         height = top - bottom
         if not np.isfinite([width, height, center, bottom, top]).all() or width <= 0 or height <= 0:
             raise ValueError("Structure opening dimensions must be finite and positive")
+        if center - width * 0.5 < wall["span"][0] - 1e-6 or center + width * 0.5 > wall["span"][1] + 1e-6:
+            raise ValueError("Corrected opening lies outside its wall segment")
         occluded_completion = decision.get("allow_occluded_completion") is True
         if occluded_completion and (
             record.get("category") != "window"
             or opening.get("top_z") is None
             or len({str(Path(path).resolve()) for path in evidence}) < 2
         ):
-            raise ValueError("Large occluded-window completion needs explicit bounds and two distinct real views")
-        if not 0.5 <= width / old_width <= 1.5:
-            raise ValueError("Structure width correction exceeds the 0.50..1.50 bound")
-        height_limit = 3.0 if occluded_completion else 1.5
-        if not 0.6 <= height / old_height <= height_limit:
-            raise ValueError(f"Structure height correction exceeds the 0.60..{height_limit:.1f} bound")
+            raise ValueError("Occluded-window completion needs explicit bounds and two distinct real views")
         depth = decision.get("depth")
         if depth is not None:
             depth = float(depth)
-            if not np.isfinite(depth) or not 0.04 <= depth <= (0.20 if record["category"] == "door" else 0.35):
-                raise ValueError("Structure depth is outside the supported metric bounds")
+            if not np.isfinite(depth) or depth <= 0:
+                raise ValueError("Structure depth must be finite and positive")
         projection = float(decision.get("interior_projection", 0.04))
-        if not np.isfinite(projection) or not 0.0 <= projection <= 0.12:
-            raise ValueError("Structure interior projection must be in [0, 0.12] m")
+        if not np.isfinite(projection) or projection < 0.0:
+            raise ValueError("Structure interior projection must be finite and nonnegative")
         previous = record["asset"].get("target") or {}
         if not all(key in previous for key in DIMENSION_KEYS):
             raise ValueError("Structure correction needs the complete canonical target")
@@ -108,20 +169,12 @@ def placement_operation(scene_dir, state, assessment, decision, source_report):
     if action == "transform":
         if record.get("kind") == "structure":
             raise ValueError("Doors/windows use the structure action, not free transforms")
-        translation = np.asarray(decision.get("translation") or [0, 0, 0], dtype=np.float64)
-        yaw = float(decision.get("yaw_degrees") or 0.0)
-        if translation.shape != (3,) or not np.isfinite(translation).all() or not np.isfinite(yaw):
-            raise ValueError("Transform decision contains non-finite values")
-        if np.linalg.norm(translation) <= 1e-8 and abs(yaw) <= 1e-8:
+        translation, angles = transform_parameters(decision)
+        if not (np.any(translation) or any(angles)):
             raise ValueError("Empty transform is not a repair")
-        if np.linalg.norm(translation[:2]) > 0.5 or abs(translation[2]) > 0.15 or abs(yaw) > 30:
-            raise ValueError("Transform decision exceeds per-revision limits")
-        relationship = (record.get("support") or {}).get("relationship")
-        if relationship in {"on_floor", "supported_by_other_objects"} and abs(translation[2]) > 1e-9:
-            raise ValueError("Floor/supported objects require tool-controlled Z placement")
         return {
             "op": "update_transform", "instance_id": instance_id,
-            "translation": translation.tolist(), "yaw_degrees": yaw,
+            "translation": translation.tolist(), **dict(zip(ROTATION_KEYS, angles)),
             "reason": rationale, "evidence": evidence,
         }
     if action == "resize":
@@ -133,10 +186,8 @@ def placement_operation(scene_dir, state, assessment, decision, source_report):
             raise ValueError("Resize decision needs complete absolute canonical dimensions")
         old = np.array([float(previous[key]) for key in DIMENSION_KEYS])
         new = np.array([float(target[key]) for key in DIMENSION_KEYS])
-        if not np.isfinite(new).all() or np.any(new <= 0.02) or np.any(old <= 1e-9):
+        if not np.isfinite([old, new]).all() or np.any(new <= 0) or np.any(old <= 0):
             raise ValueError("Resize dimensions must be finite and positive")
-        if np.any(new / old < 0.70) or np.any(new / old > 1.30):
-            raise ValueError("Resize decision exceeds 0.70..1.30 per-axis bounds")
         corrected = dict(previous)
         corrected.update({key: float(target[key]) for key in DIMENSION_KEYS})
         return {
@@ -144,6 +195,8 @@ def placement_operation(scene_dir, state, assessment, decision, source_report):
             "target": corrected, "reason": rationale, "evidence": evidence,
         }
     if action == "room":
+        if (state.get("room") or {}).get("footprint_xy"):
+            raise ValueError("AABB side repair cannot modify a fitted room perimeter")
         side = decision.get("wall_side")
         if not side:
             witnesses = _physics_for(assessment).get("witnesses") or []

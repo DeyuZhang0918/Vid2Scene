@@ -12,9 +12,9 @@ The pipeline combines multi-view geometry, open-vocabulary segmentation, generat
 2. **Object discovery and tracking.** DeepSeek progressively discovers furniture categories from coverage-selected frames; SAM3 tracks furniture plus doors/windows across the video. Point-cloud deduplication and post-SAM3D mesh deduplication merge repeated observations of the same instance.
 3. **Unified instance review.** A review agent (DSH headless, with a per-object DeepSeek JSON fallback) checks every candidate against real-frame evidence; only validated explicit rejections are removed.
 4. **Editable asset generation.** SAM3D predicts each object's complete mesh and initial pose. Seedream generates three canonical-front candidates from the same cutout/crop evidence; one DSH agent inspects all candidates plus the originals, selects the best, and writes a **sand3d** program that rebuilds the object as named parts with PBR materials. Per-instance failures fall back to the SAM3D mesh.
-5. **Alignment and semantic placement.** MASt3R correspondences between real and rendered views refine object poses. Semantic rules then align objects with gravity, seat them on real upward-facing surfaces of named parts, attach or embed them into walls, and cut real door/window openings. A component-level scene graph (rooted at `floor`, with only `supported_by` / `attached_to` edges) records the final topology.
+5. **Alignment and semantic placement.** MASt3R correspondences between real and rendered views refine object poses. The relationship model receives annotated frames and the actual sand3d part lists for visible assets. Semantic rules then align objects with gravity, seat them on real upward-facing surfaces, attach or embed them into walls, and cut real door/window openings. A component-level scene graph records the primary support or attachment and verified secondary contacts.
 6. **Optional metric scale.** An isolated MoGe-3 step estimates one global scale factor from ceiling-rich frames and consistently rescales geometry, point cloud, depths and camera translations.
-7. **Optional multi-agent optimization.** A post-export agent team — visual Critics, a bounded Placement Planner, isolated sand3d Modelers and independent Verifiers, coordinated by a deterministic Coordinator — iteratively repairs appearance and physical issues. Every change becomes a rollback-able revision that must pass deterministic geometry/physics validation and independent visual review; blocking collision or out-of-room issues are always scheduled before appearance work.
+7. **Optional multi-agent optimization.** Visual Critics, a Placement Planner, sand3d Modelers and independent Verifiers repair appearance, geometry and placement in revisioned scenes. The Planner can propose XYZ translation, rotation about all three world axes, and positive absolute asset dimensions. It can confirm floor support and use inferred leaning contacts when planning placement. The validator blocks new or worsened high-confidence physics issues and reports inherited violations for independent visual review. Blocking collision and out-of-room issues are scheduled before appearance work.
 8. **Export and rendering.** The Y-up GLB keeps one root node per object and one child per named part. Blender Cycles scripts render orbit videos, captured-camera trajectory replays and input-vs-reconstruction comparisons.
 
 Further reading:
@@ -123,6 +123,46 @@ python main.py \
 
 The main output is `outputs/<scene>/final_scene.glb` together with per-stage audit artifacts (`replacements/`, `structures/`, `scene_structure_graph.json`, validation reports, and more).
 
+### Orthogonal wall protrusions and recesses
+
+`main.py` and `outputs/run_stage35_batch.py` default to `--room_layout_mode wall_step`.
+When floor and wall materials are enabled, the pipeline uses the reconstructed
+point maps, SAM3 masks and camera trajectory before SAM3D to fit separate
+rectangular protrusions and recesses, including multiple changes along one wall.
+It also supports rectangular corner cuts and extensions that continue one
+adjacent wall. The changes must form a single closed orthogonal perimeter that
+keeps the observed floor and captured cameras. Install `mapbox-earcut` for the
+polygonal shell. Missing triangulation support, insufficient evidence,
+incompatible wall thickness, or lost accepted door/window tracks can cause a
+rectangular fallback. `room_layout.json` records the decision in `wall_steps`
+and the resulting wall IDs, with `wall_step` kept for a single mid-wall edit.
+
+An accepted layout supplies the wall segments for door/window openings,
+wall-mounted objects, the semantic graph and scene revisions. The floor and
+ceiling share that polygon. Orbit previews show the interior with the ceiling
+hidden from the camera. Use `--room_layout_mode rectangular` to explicitly
+select the rectangular pipeline. Slanted walls, curved walls and multi-room
+layouts are outside the fitter's model.
+
+### Codex agent backend
+
+`--agent_backend codex` runs the vision JSON calls and local agent tasks through
+the Codex CLI with `gpt-6.2-sol` at `xhigh`. The CLI uses the current Codex login.
+Ark credentials are still used for Seedream candidate generation.
+
+```bash
+codex login status
+python outputs/run_stage35_batch.py --scene all \
+  --agent_backend codex --agent-optimize --output_root outputs/codex_batch
+```
+
+The backend option also applies to `main.py` and `outputs/run_scene_agents.py`.
+Use `--codex_bin` to select the CLI executable. The default backend is
+`deepseek`. The run records Codex turns, model/effort, output schemas, and
+successful evidence-tool reads. Asset selection requires tool receipts for
+each of the three candidates and the two captured references before applying
+the existing selected-image and GLB validation.
+
 ### Rendering and optimization tools
 
 ```bash
@@ -141,7 +181,45 @@ python outputs/run_stage35_batch.py --scene all --output_root outputs/<batch> --
 
 # Audit an existing scene without reloading models
 python outputs/validate_stage35.py outputs/<scene>
+
+# Rebuild one orthogonal protrusion or recess from a finished scene's cached RGB-D
+python outputs/rebuild_room_layout.py outputs/new_batch_agent_pipeline_v1/hallway outputs/hallway_wall_layout
 ```
+
+Agent optimization defaults to a maximum of three rounds, with up to six
+objects per round and three workers. Use `--max-rounds 10` for an existing
+metric scene or `--agent-optimize --agent-rounds 10` in the batch runner. The
+optimizer can finish early when no actionable candidates are available outside
+cooldown. Check `agent_optimization/<run_id>/run_report.json` for the rounds
+executed, the accepted revisions, and the final revision.
+
+The offline room-layout tool uses the cached SAM3 room masks, room geometry and
+materials from an existing export. It fits a single wall step with multi-view
+evidence, retains a rectangle when the evidence is insufficient, and generates a
+matching floor, walls and ceiling with existing openings. It writes standalone
+and combined GLBs, a top-down comparison, a report, and a scene graph bound to the
+actual wall segments. It requires `mapbox-earcut` for triangulation and
+Matplotlib for the plot.
+
+The component graph uses `supported_by` and `attached_to` for primary relations,
+plus `touching` and `leans_against` for additional contacts. Geometry checks
+validate observed contacts against the exported GLB. Reviewed `required`
+contacts also gate acceptance of scene revisions. Use
+`outputs/scene_structure_graph_tool.py --help` for scene analysis,
+`--room-layout` for an offline shell, and `--contacts` to supply reviewed
+contact records. See [the graph contract](docs/implementation_details.md#12-组件级场景图).
+
+## Validation
+
+Run the focused placement and physics checks with
+`python -m unittest discover -s tests` in the project environment.
+
+In a fresh 200-frame ICL living-room run, high-confidence physics issues fell
+from six to zero in the first three Agent rounds. The run completed ten rounds
+and kept the revision accepted in round nine. Later rounds mainly refined
+appearance, and all five exported videos passed full decoding. See the
+[run record](AGENTS.md#ten-round-icl-living-room-validation-2026-12-05) for
+the remaining geometry issues and the corrected mask measurements.
 
 ## Repository layout
 

@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.scene_agent.evaluate import validate_revision  # noqa: E402
 from src.scene_agent.state import write_json_atomic  # noqa: E402
+from src.agent_backend import add_backend_arguments  # noqa: E402
 from src.scene_agent.workflow import SceneAgentConfig, SceneAgentCoordinator  # noqa: E402
 
 
@@ -33,6 +34,7 @@ def main():
     parser.add_argument("--reuse-assessments", default=None, help="Existing critic_report.json for the first optimization round")
     parser.add_argument("--critic-only", action="store_true")
     parser.add_argument("--baseline-only", action="store_true")
+    add_backend_arguments(parser)
     args = parser.parse_args()
     if args.workers < 1 or args.max_rounds < 0 or args.max_assets_per_round < 1:
         parser.error("Workers/max-assets must be positive and max-rounds nonnegative")
@@ -45,6 +47,8 @@ def main():
         modeling_effort=args.modeling_effort,
         critic_effort=args.critic_effort,
         verifier_effort=args.verifier_effort,
+        agent_backend=args.agent_backend,
+        codex_bin=args.codex_bin,
         dsh_bin=args.dsh_bin,
         sand3d_root=args.sand3d_root,
         render_device=args.render_device,

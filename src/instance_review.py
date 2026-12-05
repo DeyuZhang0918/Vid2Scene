@@ -187,24 +187,31 @@ This is a semantic/segmentation audit, not a request to rebuild or move anything
 
 ## How to inspect evidence
 - Read the JSON index first: {index_path}
-- Process every indexed instance exactly once. For each one, use read_image on its
-  `evidence_sheet` (full frame with red SAM3 mask + original crop). Read its metadata
-  JSON when useful.
-- If the first sheet is insufficient, inspect only that instance's supplemental views.
-  Do not create a giant all-object image and do not read every supplemental image by
-  default. Work through the candidates systematically.
+- Use read_image on every candidate's `evidence_sheet` (full frame with red SAM3
+  mask + original crop) before finalizing decisions. Read metadata when useful.
+- Compare sheets for same-category candidates before accepting them as distinct.
+  Match their physical location and visible boundaries using fixed landmarks across
+  frames. For unclear identity or category, inspect the relevant supplemental views
+  for the candidate and any plausible duplicate.
 - Red pixels are the proposed object mask; the white box is only its image bounds.
   The category string is a hypothesis, not proof.
 
 ## Decision rules
 - `accept`: the mask contains a real, spatially distinct instance of the claimed object,
   even if the mask is incomplete or the object is partially occluded.
+- If multiple tracks cover one physical object of the claimed category, accept only
+  the candidate with the clearest and most complete mask coverage across frames.
+  Reject the other tracks as duplicates, including tracks that isolate a real part
+  of the object. Give the kept instance_id and the shared location or feature in
+  each duplicate's reason. Similar appearance or partial masks alone do not establish
+  a duplicate.
 - `reject`: positive visual evidence that this is a false candidate, especially a bare
   wall/floor/ceiling area, wallpaper, wall panel, baseboard, molding, door/window trim,
   or another room-shell fragment with no independently existing claimed object.
-- Also reject a mask that clearly contains an unrelated object instead of the claimed
-  one. If the label is merely imperfect but the mask isolates a real movable object,
-  prefer `uncertain` over deleting it.
+- Reject a mask when visible features establish a different object category, even if
+  it isolates a real movable object. For example, reject a TV stand candidate if the
+  views clearly identify a separate coffee table in front of the sofa. Use `uncertain`
+  if the views show only a clipped furniture corner with no identifying features.
 - Do NOT reject merely because an object is flat, thin, wall-mounted, transparent,
   textureless, partially occluded, seen at an oblique angle, or has an incomplete mask.
   Real paintings, boards, doors and windows can have all of these properties.
@@ -222,7 +229,8 @@ Write valid JSON to exactly: {decisions_path}
 Shape:
 {{"decisions": [{{"instance_id": "...", "category": "...", "decision": "accept|reject|uncertain", "observation": "what is actually visible", "reason": "concise evidence-based reason", "confidence": 0.0, "evidence": ["absolute image path used"]}}]}}
 - Include exactly one entry for every indexed instance_id, with its exact category.
-- Every entry must cite at least one image path from that instance's own index entry.
+- Cite only images from that instance's own index entry, with at least one image per
+  decision. Name the compared candidate in the reason for a duplicate rejection.
 - A reject requires a concrete reason and direct visual evidence, not a guess.
 - Do not modify evidence or any pipeline files. Do not use the network.
 - After writing decisions.json, re-read it to check JSON validity and full coverage,
@@ -340,6 +348,7 @@ def _dsh_summary(result):
         key: result.get(key) for key in (
             "returncode", "completed", "timed_out", "elapsed_seconds", "session_id",
             "tool_calls", "tool_errors", "events_path", "stderr_path", "final_reason",
+            "backend", "model", "reasoning_effort",
         )
     }
 
@@ -361,11 +370,12 @@ def run_direct_review(items, client=None, max_attempts=2):
             image = image.copy()
         user = f"""Audit one ordinary indoor reconstruction candidate: {instance_id} ({item['kind']}).
 The attached sheet shows the real frame with the proposed SAM mask and its original crop.
-Decide whether the mask isolates the claimed real object rather than a room-shell fragment
-or an unrelated object. Accept incomplete/occluded but real objects. Reject only with
-positive direct evidence. Do not reject a painting, board, door/window, transparent or
-wall-mounted object merely for being flat, thin or incomplete. Neutralized display imagery
-is intentional; judge the physical display/frame. Use uncertain when evidence is insufficient.
+Accept an incomplete or occluded mask if the visible features still identify the claimed
+object. Reject only when positive evidence shows a room-shell fragment or a different
+object category. A real object with inconclusive category evidence is uncertain. A clipped
+furniture corner alone cannot establish a TV stand or a different furniture category.
+Do not reject a painting, board, door/window, transparent or wall-mounted object merely
+for being flat, thin or incomplete. Judge a neutralized screen by its physical display/frame.
 Return one JSON object with instance_id, category, decision (accept|reject|uncertain),
 observation, reason, confidence (0..1), and evidence (list containing the supplied sheet path).
 Exact instance_id: {instance_id}. Exact category: {item['category']}.
@@ -376,7 +386,7 @@ Evidence sheet: {image_path}
             try:
                 payload = client.complete_json(
                     "You are an evidence-based indoor segmentation reviewer. Return precise non-sensitive JSON only.",
-                    user, images=[image], max_tokens=1200,
+                    user, images=[image], max_tokens=1200, task="instance_review",
                 )
                 entry = payload.get("assessment") or payload
                 if isinstance(entry, dict) and isinstance(entry.get("decisions"), list):
@@ -478,7 +488,14 @@ def run_prepared_review(items, review_root, dsh_runner, max_attempts=3):
         if result is not None:
             report["dsh"] = attempt_record["dsh"]
     if not report["ok"]:
-        direct_decisions, direct_errors, direct_attempts = run_direct_review(items)
+        from src.agent_backend import make_json_client
+
+        backend = getattr(dsh_runner, "backend", "deepseek")
+        client = make_json_client(
+            backend, review_root / "direct_calls", codex_bin=getattr(dsh_runner, "executable", "codex"),
+            timeout=300, max_retries=2,
+        )
+        direct_decisions, direct_errors, direct_attempts = run_direct_review(items, client=client)
         complete = len(direct_decisions) == len(items)
         report["direct_fallback"] = {
             "used": True, "complete": complete,
@@ -488,7 +505,7 @@ def run_prepared_review(items, review_root, dsh_runner, max_attempts=3):
             decisions = direct_decisions
             report.update({
                 "status": "applied", "ok": True, "validation_errors": [],
-                "method": "per_instance_deepseek_json_fallback",
+                "method": f"per_instance_{backend}_json_fallback",
             })
         else:
             report["validation_errors"].append(

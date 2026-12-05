@@ -1,8 +1,7 @@
-"""Transactional scene revisions, bounded edits, sand3d rebuilding and rollback."""
+"""Transactional scene revisions, sand3d rebuilding and rollback."""
 
 import copy
 import json
-import math
 import os
 import shutil
 import uuid
@@ -10,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import trimesh
+from scipy.spatial.transform import Rotation
 
 from src.replacement.sand3d_asset import (
     GLB_TO_ZUP,
@@ -19,8 +19,12 @@ from src.replacement.sand3d_asset import (
     parts_size,
 )
 from src.replacement.structure_replacer import audit_structure_materials
+from src.physical_contacts import assess_secondary_contacts, world_meshes
 from src.floor_generation import create_textured_floor
+from src.room_layout import create_layout_shell
 from src.room_structure import camera_centers_from_extrinsics, constrain_fallback_room_bounds
+from src.room_structure_generation import room_wall_specs
+from src.scene_agent.placement import transform_parameters, validate_floor_support_operation
 from src.scene_agent.texturing import TEXTURE_CATEGORIES, apply_artwork_texture
 from src.scene_structure_graph import (
     build_scene_structure_graph,
@@ -35,6 +39,7 @@ from src.scene_agent.state import (
     referenced_path,
     safe_id,
     scene_reference,
+    secondary_contact_candidates,
     write_json_atomic,
 )
 from src.support_surfaces import (
@@ -87,12 +92,30 @@ def _bounds_from_parts(parts, matrix):
     return np.stack([vertices.min(axis=0), vertices.max(axis=0)])
 
 
-def _opening_for_object(object_record, bounds):
+def _fallback_parts(baseline_scene, record):
+    baseline_names = record.get("baseline_node_names") or []
+    parts = record.get("parts") or []
+    names = baseline_names if len(baseline_names) == len(parts) else [part["source_node"] for part in parts]
+    for name, part in zip(names, parts):
+        if name not in baseline_scene.graph:
+            raise ValueError(f"{record['instance_id']}: missing fallback baseline node {name}")
+        transform, geometry_name = baseline_scene.graph[name]
+        matrix = GLB_TO_ZUP @ np.asarray(transform, dtype=np.float64)
+        yield part, name, baseline_scene.geometry[geometry_name], matrix
+
+
+def _structure_wall(room, wall_id):
+    wall = room_wall_specs(room).get(wall_id)
+    if wall is None:
+        raise ValueError(f"Unknown frozen wall segment: {wall_id}")
+    return wall
+
+
+def _opening_for_object(object_record, bounds, room):
     structure = object_record.get("structure") or {}
     wall_id = structure.get("wall_id")
-    if wall_id not in {"x_min", "x_max", "y_min", "y_max"}:
-        raise ValueError(f"Missing wall assignment for {object_record['instance_id']}")
-    horizontal_axis = 0 if wall_id.startswith("y_") else 1
+    wall = _structure_wall(room, wall_id)
+    horizontal_axis = 1 - wall["axis"]
     opening = {
         "structure_id": object_record["instance_id"],
         "wall_id": wall_id,
@@ -101,7 +124,11 @@ def _opening_for_object(object_record, bounds):
         "size_source": "revisioned_complete_sand3d_world_bounds",
     }
     structure["opening"] = opening
-    structure["rect"] = [*opening["horizontal_bounds"], *opening["vertical_bounds"]]
+    if room.get("wall_segments"):
+        local_span = sorted(value * wall["tangent"][horizontal_axis] for value in opening["horizontal_bounds"])
+        structure["rect"] = [*local_span, *opening["vertical_bounds"]]
+    else:
+        structure["rect"] = [*opening["horizontal_bounds"], *opening["vertical_bounds"]]
     pose = structure.get("pose_refinement")
     if pose:
         normal_axis = 1 - horizontal_axis
@@ -125,12 +152,17 @@ def _material_directory(value):
 def rebuild_scene(scene_dir, state, baseline_scene, output_path):
     scene_dir = Path(scene_dir).resolve()
     scene = trimesh.Scene()
-    claimed = set()
+    claimed = {
+        name for record in (state.get("removed_objects") or {}).values()
+        for name in record["node_names"]
+    }
     for record in state["objects"].values():
         claimed.update(record.get("baseline_node_names") or [])
         claimed.update(part["source_node"] for part in record.get("parts") or [])
+    room = state["room"]
+    polygon_layout = bool(room.get("footprint_xy"))
     floor_mesh = None
-    regenerate_floor = bool(
+    regenerate_floor = not polygon_layout and bool(
         (state.get("room") or {}).get("floor_bounds_dirty")
         or (state.get("room") or {}).get("camera_containment")
     )
@@ -181,21 +213,9 @@ def rebuild_scene(scene_dir, state, baseline_scene, output_path):
                 })
         else:
             world_vertices = []
-            baseline_names = record.get("baseline_node_names") or []
-            current_parts = record.get("parts") or []
-            for part_index, part in enumerate(current_parts):
-                name = (
-                    baseline_names[part_index]
-                    if len(baseline_names) == len(current_parts)
-                    else part["source_node"]
-                )
-                if name not in baseline_scene.graph:
-                    raise ValueError(f"{instance_id}: missing fallback baseline node {name}")
-                old_transform, geometry_name = baseline_scene.graph[name]
-                old_matrix = GLB_TO_ZUP @ np.asarray(old_transform, dtype=np.float64)
-                mesh = baseline_scene.geometry[geometry_name].copy()
+            for part, new_name, source_mesh, old_matrix in _fallback_parts(baseline_scene, record):
+                mesh = source_mesh.copy()
                 new_matrix = matrix @ old_matrix
-                new_name = name
                 scene.add_geometry(
                     mesh, geom_name=new_name, node_name=new_name,
                     parent_node_name=root, transform=new_matrix,
@@ -214,7 +234,7 @@ def rebuild_scene(scene_dir, state, baseline_scene, output_path):
         record["parts"] = new_part_records
         record["world_bounds"] = world_bounds.tolist()
         if record["kind"] == "structure":
-            openings.append(_opening_for_object(record, world_bounds))
+            openings.append(_opening_for_object(record, world_bounds, room))
     if regenerate_floor:
         material = state["room"].get("floor_material")
         if not material:
@@ -242,7 +262,23 @@ def rebuild_scene(scene_dir, state, baseline_scene, output_path):
             "world_bounds": floor_mesh.bounds.tolist(),
         }
         state["room"].pop("floor_bounds_dirty", None)
-    if state["room"].get("wall_material"):
+    if polygon_layout:
+        if floor_mesh is None:
+            raise ValueError("Cannot rebuild a room layout without its baseline floor")
+        obsolete = [scene.graph[name][1] for name in ("floor", "ceiling") if name in scene.graph.nodes_geometry]
+        scene.delete_geometry(obsolete)
+        shell, info = create_layout_shell(
+            {"footprint_xy": room["footprint_xy"], "walls": room["wall_segments"]}, room["height"],
+            room.get("height_source"), {"thickness_m": room["floor_thickness"], "tile_size_m": room["floor_tile_size"]},
+            floor_mesh.visual.material, _material_directory(room["wall_material"]),
+            room["wall_thickness"], room["wall_tile_size"], openings,
+        )
+        room_nodes = {name: data for name, data in room["nodes"].items() if not name.startswith("wall_")}
+        for name, mesh in shell.items():
+            scene.add_geometry(mesh, geom_name=name, node_name=name)
+            room_nodes[name] = {"world_transform": np.eye(4).tolist(), "world_bounds": mesh.bounds.tolist()}
+        room.update(nodes=room_nodes, wall_segments=info["walls"], wall_openings=info["openings"], wall_material_info=info)
+    elif room.get("wall_material"):
         if floor_mesh is None:
             raise ValueError("Cannot rebuild walls without the floor mesh")
         walls, info = create_textured_walls(
@@ -273,38 +309,72 @@ def rebuild_scene(scene_dir, state, baseline_scene, output_path):
     return scene
 
 
-def repair_support_chain(scene_dir, state, changed_ids):
+def _support_info(scene_dir, record, baseline_scene):
+    delta = np.asarray(record.get("world_delta") or np.eye(4), dtype=np.float64)
+    if record.get("asset") and record.get("canonical_to_world") is not None:
+        info = _object_info(scene_dir, record)
+        info["T"] = delta @ info["T"]
+        return info, "canonical_to_world", delta
+    meshes = [mesh.copy().apply_transform(matrix) for _, _, mesh, matrix in _fallback_parts(baseline_scene, record)]
+    if not meshes:
+        raise ValueError(f"{record['instance_id']}: no fallback mesh for support repair")
+    mesh = meshes[0] if len(meshes) == 1 else trimesh.util.concatenate(meshes)
+    return {"original_mesh": mesh, "T": delta}, "world_delta", np.eye(4)
+
+
+def repair_support_chain(scene_dir, state, changed_ids, baseline_scene):
     changed_ids = set(changed_ids)
     graph = state.get("support_graph") or {}
     support_of = graph.get("effective_support_of") or {}
     order = graph.get("order") or list(state["objects"])
     repaired = {}
     affected = set(changed_ids)
+    for instance_id in sorted(changed_ids & state["objects"].keys()):
+        record = state["objects"][instance_id]
+        support = record.get("support") or {}
+        if support.get("support_placement_method") != "revision_floor_support":
+            continue
+        floor_matrix, floor_geometry = baseline_scene.graph["floor"]
+        floor_top = _bounds_from_parts(
+            [{"mesh": baseline_scene.geometry[floor_geometry]}], GLB_TO_ZUP @ floor_matrix,
+        )[1, 2]
+        info, transform_key, parent = _support_info(scene_dir, record, baseline_scene)
+        bottom = bottom_footprint(info)["z_min"]
+        dz = float(floor_top - bottom)
+        if abs(dz) <= 1e-6 and support.get("placement"):
+            continue
+        matrix = info["T"].copy()
+        matrix[2, 3] += dz
+        record[transform_key] = np.linalg.solve(parent, matrix).tolist()
+        support["placement"] = {
+            "method": "revision_floor_support", "floor_z": float(floor_top),
+            "previous_bottom_z": bottom, "translation": [0.0, 0.0, dz],
+        }
+        repaired[instance_id] = support["placement"]
     for target_id in order:
         support_id = support_of.get(target_id)
         if not support_id or target_id not in state["objects"] or support_id not in state["objects"]:
             continue
         if target_id not in affected and support_id not in affected:
             continue
-        support = _object_info(scene_dir, state["objects"][support_id])
-        target = _object_info(scene_dir, state["objects"][target_id])
+        record = state["objects"][target_id]
+        support, _, _ = _support_info(scene_dir, state["objects"][support_id], baseline_scene)
+        target, transform_key, parent_transform = _support_info(scene_dir, record, baseline_scene)
+        previous_matrix = target["T"]
         footprint = bottom_footprint(target)
         surfaces = extract_surfaces(support)
-        candidates = scored_candidates(footprint, surfaces)
+        candidates = scored_candidates(footprint, surfaces, max_height_above=np.inf)
         if not candidates:
-            raise ValueError(f"{support_id}: sand3d revision lost every usable upward support surface")
-        assigned = (state["objects"][target_id].get("support") or {}).get("support_surface_id")
-        selected = choose_surface(candidates, assigned_id=assigned)
+            raise ValueError(f"{support_id}: revision lost every usable upward support surface")
+        assigned = (record.get("support") or {}).get("support_surface_id")
+        selected = choose_surface(candidates, assigned_id=assigned, assigned_max_height_above=np.inf)
         if selected is None:
             raise ValueError(f"{support_id}: no valid support surface for {target_id}")
-        target, placement = place_on_surface(target, selected)
-        record = state["objects"][target_id]
-        previous_matrix = np.asarray(record["canonical_to_world"], dtype=np.float64)
-        new_matrix = np.asarray(target["T"], dtype=np.float64)
-        previous_surface = (record.get("support") or {}).get("support_surface_id")
-        if previous_surface == selected["id"] and np.allclose(previous_matrix, new_matrix, atol=1e-5, rtol=0):
+        target, placement = place_on_surface(target, selected, max_xy_shift=np.inf)
+        new_matrix = target["T"]
+        if assigned == selected["id"] and np.allclose(previous_matrix, new_matrix, atol=1e-5, rtol=0):
             continue
-        record["canonical_to_world"] = new_matrix.tolist()
+        record[transform_key] = np.linalg.solve(parent_transform, new_matrix).tolist()
         record.setdefault("support", {})["support_surface_id"] = selected["id"]
         record["support"]["support_surface_part"] = selected["part"]
         record["support"]["support_component_id"] = component_id(support_id, selected["part"])
@@ -316,6 +386,12 @@ def repair_support_chain(scene_dir, state, changed_ids):
         repaired[target_id] = record["support"]["placement"]
         affected.add(target_id)
     return repaired
+
+
+class RevisionOperationError(ValueError):
+    def __init__(self, operation, error):
+        self.instance_id = operation.get("instance_id")
+        super().__init__(f"{self.instance_id} [{operation.get('op')}]: {error}")
 
 
 class SceneRevisionStore:
@@ -396,11 +472,25 @@ class SceneRevisionStore:
         changed = set()
         try:
             for operation in patch.get("operations") or []:
-                changed.update(self._apply_operation(state, operation, directory))
-            repaired = repair_support_chain(self.scene_dir, state, changed)
-            changed.update(repaired)
+                try:
+                    changed.update(self._apply_operation(state, operation, directory))
+                except (TypeError, ValueError, FileNotFoundError) as error:
+                    raise RevisionOperationError(operation, error) from error
             baseline = trimesh.load(self.glb_path("r000000"), force="scene", process=False)
-            rebuild_scene(self.scene_dir, state, baseline, directory / "final_scene.glb")
+            repaired = repair_support_chain(self.scene_dir, state, changed, baseline)
+            changed.update(repaired)
+            scene = rebuild_scene(self.scene_dir, state, baseline, directory / "final_scene.glb")
+            contacts = secondary_contact_candidates(self.scene_dir, state)
+            if contacts:
+                verified, issues = assess_secondary_contacts(state, world_meshes(scene), contacts)
+                failed = {(item["source"], item["target"]) for item in issues}
+                # Keep broken required edges for the revision validator. Optional
+                # observations describe the new geometry and can drop out.
+                state["secondary_contacts"] = verified + [
+                    edge for edge in contacts if edge["enforcement"] == "required"
+                    and (edge["source"], edge["target"]) in failed
+                ]
+                state["secondary_contact_issues"] = issues
             state["scene_structure_graph"] = build_scene_structure_graph(state)
             state.setdefault("history", []).append({
                 "revision": revision,
@@ -428,7 +518,8 @@ class SceneRevisionStore:
         kind = operation.get("op")
         if kind == "add_object":
             instance_id = operation.get("instance_id")
-            if not isinstance(instance_id, str) or instance_id in state["objects"]:
+            if (not isinstance(instance_id, str) or instance_id in state["objects"]
+                    or instance_id in (state.get("removed_objects") or {})):
                 raise ValueError(f"Added object needs a new instance id: {instance_id}")
             category, separator, index_text = instance_id.rpartition(":")
             if not separator or not category.strip() or not index_text.isdigit():
@@ -455,11 +546,11 @@ class SceneRevisionStore:
             relationship = support.get("relationship")
             if relationship not in {"attached_to_wall", "supported_by_floor"}:
                 raise ValueError("add_object needs an explicit wall attachment or floor support")
-            if relationship == "attached_to_wall" and support.get("wall_id") not in {"x_min", "x_max", "y_min", "y_max"}:
+            if relationship == "attached_to_wall" and support.get("wall_id") not in room_wall_specs(state["room"]):
                 raise ValueError("A wall-added object needs its frozen AABB wall assignment")
             target = (record.get("asset") or {}).get("target") or {}
             dimensions = np.array([target.get(key, 0.0) for key in ("width", "depth", "height")], dtype=np.float64)
-            if not np.isfinite(dimensions).all() or np.any(dimensions <= 0.002):
+            if not np.isfinite(dimensions).all() or np.any(dimensions <= 0):
                 raise ValueError("add_object needs positive canonical width/depth/height")
             evidence = record.get("evidence") or {}
             metadata = referenced_path(self.scene_dir, evidence.get("review_metadata"))
@@ -497,6 +588,8 @@ class SceneRevisionStore:
             return {instance_id}
         if kind == "repair_fallback_room_bounds":
             room = state.get("room") or {}
+            if room.get("footprint_xy"):
+                raise ValueError("AABB side repair cannot modify a fitted room perimeter")
             bounds = np.asarray(room.get("floor_xy_bounds"), dtype=np.float64)
             if bounds.shape != (2, 2):
                 raise ValueError("Room repair requires finite XY bounds")
@@ -602,36 +695,70 @@ class SceneRevisionStore:
         if instance_id not in state["objects"]:
             raise ValueError(f"Unknown object in patch: {instance_id}")
         record = state["objects"][instance_id]
+        if kind == "set_floor_support":
+            validate_floor_support_operation(self.scene_dir, state, record, operation)
+            previous = record.get("support") or {}
+            record["support"] = {
+                "relationship": "supported_by_floor", "support_surface_id": "floor/top#0",
+                "support_placement_method": "revision_floor_support",
+                "source": "reviewed_captured_views",
+                "previous_relationship": previous.get("relationship"),
+                "evidence": operation["evidence"], "reason": operation["reason"],
+            }
+            graph = state.get("support_graph") or {}
+            support_id = (graph.get("effective_support_of") or {}).pop(instance_id, None)
+            if support_id and instance_id in (graph.get("edges") or {}).get(support_id, []):
+                graph["edges"][support_id].remove(instance_id)
+                if not graph["edges"][support_id]:
+                    del graph["edges"][support_id]
+            return {instance_id}
+        if kind == "remove_object":
+            if record.get("kind") != "furniture":
+                raise ValueError("remove_object only accepts furniture instances")
+            graph = state.get("support_graph") or {}
+            support_of = graph.get("effective_support_of") or {}
+            dependents = {
+                key for key, item in state["objects"].items()
+                if (item.get("support") or {}).get("support_instance_id") == instance_id
+                or support_of.get(key) == instance_id
+            }
+            if dependents:
+                raise ValueError(f"{instance_id} still supports or attaches {sorted(dependents)}")
+            def involves_removed(edge):
+                return any((edge.get(key) or "").split("/", 1)[0] == instance_id for key in ("source", "target"))
+
+            contacts = state.get("secondary_contacts") or []
+            if any(edge.get("enforcement") == "required" and involves_removed(edge) for edge in contacts):
+                raise ValueError(f"{instance_id} still belongs to a required contact")
+            for key in ("secondary_contacts", "secondary_contact_issues"):
+                if key in state:
+                    state[key] = [edge for edge in state[key] or [] if not involves_removed(edge)]
+            if graph:
+                graph["effective_support_of"] = {key: value for key, value in support_of.items() if key != instance_id}
+                graph["order"] = [key for key in graph.get("order", []) if key != instance_id]
+                graph["edges"] = {
+                    key: [child for child in children if child != instance_id]
+                    for key, children in (graph.get("edges") or {}).items()
+                    if key != instance_id and any(child != instance_id for child in children)
+                }
+                graph["broken_edges"] = [
+                    edge for edge in graph.get("broken_edges", [])
+                    if instance_id not in (edge.get("target"), edge.get("support"))
+                ]
+            state.setdefault("removed_objects", {})[instance_id] = {
+                "node_names": sorted(set(record.get("baseline_node_names") or ())
+                                     | {part["source_node"] for part in record.get("parts") or []}),
+                "reason": operation.get("reason"),
+            }
+            del state["objects"][instance_id]
+            return {instance_id}
         if kind == "update_transform":
-            translation = np.asarray(operation.get("translation") or [0, 0, 0], dtype=np.float64)
-            yaw = float(operation.get("yaw_degrees") or 0.0)
-            if translation.shape != (3,) or not np.isfinite(translation).all() or not math.isfinite(yaw):
-                raise ValueError("Transform values must be finite")
-            pillow_quarter_turn = operation.get("allow_pillow_quarter_turn") is True
-            if pillow_quarter_turn and (
-                record.get("category", "").strip().lower() not in {"pillow", "cushion", "throw pillow", "throw cushion"}
-                or abs(abs(yaw) - 90.0) > 1e-8 or np.linalg.norm(translation) > 1e-9
-            ):
-                raise ValueError("A pillow quarter-turn permits only an exact +/-90 degree yaw")
-            if np.linalg.norm(translation[:2]) > 0.5 or abs(translation[2]) > 0.15 or abs(yaw) > (90 if pillow_quarter_turn else 30):
-                raise ValueError("Transform exceeds the bounded per-revision edit limits")
-            relationship = (record.get("support") or {}).get("relationship")
-            if relationship in {"on_floor", "supported_by_other_objects"} and abs(translation[2]) > 1e-9:
-                raise ValueError("Supported objects must be placed by the floor/support tools, not free Z edits")
-            angle = math.radians(yaw)
-            rotation = np.array([
-                [math.cos(angle), -math.sin(angle), 0, 0],
-                [math.sin(angle), math.cos(angle), 0, 0],
-                [0, 0, 1, 0], [0, 0, 0, 1],
-            ])
+            translation, angles = transform_parameters(operation)
+            rotation = Rotation.from_euler("xyz", angles, degrees=True).as_matrix()
             center = np.asarray(record["world_bounds"], dtype=np.float64).mean(axis=0)
-            pivot = np.eye(4)
-            pivot[:3, 3] = center
-            unpivot = np.eye(4)
-            unpivot[:3, 3] = -center
             delta = np.eye(4)
-            delta[:3, 3] = translation
-            delta = delta @ pivot @ rotation @ unpivot
+            delta[:3, :3] = rotation
+            delta[:3, 3] = center + translation - rotation @ center
             record["world_delta"] = (delta @ np.asarray(record.get("world_delta") or np.eye(4))).tolist()
             return {instance_id}
         if kind == "set_asset_axis_permutation":
@@ -652,13 +779,12 @@ class SceneRevisionStore:
                 raise ValueError("Axis permutation cannot rescale or reorder dimensions differently")
             changed = self._apply_operation(state, {
                 **operation, "op": "set_asset_dimensions", "target": target,
-                "allow_axis_permutation": True,
             }, directory)
             record["asset"]["dimension_correction"]["method"] = "canonical_depth_height_permutation"
             return changed
         if kind == "set_asset_dimensions":
             if record.get("kind") != "furniture" or not record.get("asset") or record.get("canonical_to_world") is None:
-                raise ValueError("Only editable furniture sand3d assets accept bounded size correction")
+                raise ValueError("Size correction requires an editable sand3d furniture asset")
             target = operation.get("target") or {}
             previous = record["asset"].get("target") or {}
             keys = ("width", "depth", "height")
@@ -666,16 +792,9 @@ class SceneRevisionStore:
                 raise ValueError("Size correction needs complete previous and requested targets")
             old = np.array([float(previous[key]) for key in keys], dtype=np.float64)
             new = np.array([float(target[key]) for key in keys], dtype=np.float64)
-            if not np.isfinite(new).all() or np.any(new <= 0.02) or np.any(old <= 1e-9):
+            if not np.isfinite([old, new]).all() or np.any(new <= 0) or np.any(old <= 0):
                 raise ValueError("Requested asset dimensions must be finite and positive")
             ratio = new / old
-            is_axis_permutation = (
-                operation.get("allow_axis_permutation") is True
-                and record.get("category", "").strip().lower() in {"pillow", "cushion", "throw pillow", "throw cushion"}
-                and np.allclose(new, [old[0], old[2], old[1]], atol=1e-8, rtol=0)
-            )
-            if not is_axis_permutation and (np.any(ratio < 0.70) or np.any(ratio > 1.30)):
-                raise ValueError("Asset dimension correction exceeds the 0.70..1.30 per-axis bound")
             parts = _load_parts(self.scene_dir, record, preserve_materials=False)
             if parts is None:
                 raise ValueError("Size correction requires canonical sand3d parts")
@@ -700,7 +819,7 @@ class SceneRevisionStore:
             record["asset"]["target"] = corrected_target
             record["asset"]["dimension_correction"] = {
                 "previous": old.tolist(), "requested": new.tolist(), "ratio": ratio.tolist(),
-                "reason": operation.get("reason") or "Evidence-guided bounded size correction",
+                "reason": operation.get("reason") or "Evidence-guided size correction",
                 "evidence": operation.get("evidence") or [],
                 "anchor": "previous_world_xy_center_and_bottom_z",
                 "canonical_transform_policy": "unchanged_for_target_sized_rebuilt_asset",
@@ -713,7 +832,7 @@ class SceneRevisionStore:
                 raise ValueError("Structure geometry revision needs a reviewed opening and rebuilt-asset target")
             structure = record.get("structure") or {}
             wall_id = structure.get("wall_id")
-            axis = 0 if str(wall_id).startswith("x_") else 1
+            axis = _structure_wall(state["room"], wall_id)["axis"]
             tangent = 1 - axis
             bounds = np.asarray(record["world_bounds"], dtype=np.float64)
             previous_target = record["asset"]["target"]
@@ -766,9 +885,8 @@ class SceneRevisionStore:
             if record["kind"] != "structure" or not record.get("asset"):
                 raise ValueError("Only editable door/window assets accept depth correction")
             depth = float(operation.get("depth"))
-            upper = 0.20 if record["category"] == "door" else 0.35
-            if not 0.04 <= depth <= upper:
-                raise ValueError(f"Structure depth must be in [0.04, {upper}] m")
+            if not np.isfinite(depth) or depth <= 0:
+                raise ValueError("Structure depth must be finite and positive")
             old = float(record["asset"]["target"]["depth"])
             if old <= 1e-9:
                 raise ValueError("Original structure depth is degenerate")
@@ -781,7 +899,7 @@ class SceneRevisionStore:
             record["canonical_to_world"] = matrix.tolist()
             record["asset"]["target"]["depth"] = depth
             wall_id = (record.get("structure") or {}).get("wall_id")
-            axis = 0 if str(wall_id).startswith("x_") else 1
+            axis = _structure_wall(state["room"], wall_id)["axis"]
             bounds = np.asarray(record["world_bounds"], dtype=np.float64).copy()
             center = float(bounds[:, axis].mean())
             bounds[:, axis] = [center - depth * 0.5, center + depth * 0.5]
@@ -798,18 +916,13 @@ class SceneRevisionStore:
             if record["kind"] != "structure":
                 raise ValueError("Only doors/windows accept wall-projection correction")
             projection = float(operation.get("interior_projection"))
-            if not 0.0 <= projection <= 0.12:
-                raise ValueError("Interior projection must be in [0, 0.12] m")
+            if not np.isfinite(projection) or projection < 0.0:
+                raise ValueError("Interior projection must be finite and nonnegative")
             structure = record.get("structure") or {}
             wall_id = structure.get("wall_id")
-            if wall_id not in {"x_min", "x_max", "y_min", "y_max"}:
-                raise ValueError("A frozen AABB wall assignment is required")
-            axis = 0 if wall_id.startswith("x_") else 1
-            sign = 1.0 if wall_id.endswith("min") else -1.0
-            inward = np.zeros(3)
-            inward[axis] = sign
-            room_bounds = np.asarray(state["room"]["floor_xy_bounds"], dtype=np.float64)
-            wall_position = float(room_bounds[0 if sign > 0 else 1, axis])
+            wall = _structure_wall(state["room"], wall_id)
+            axis, inward, wall_position = wall["axis"], wall["inward"], wall["position"]
+            sign = inward[axis]
             bounds = np.asarray(record["world_bounds"], dtype=np.float64)
             current = float(bounds[1, axis] - wall_position) if sign > 0 else float(wall_position - bounds[0, axis])
             depth = float(bounds[1, axis] - bounds[0, axis])
@@ -830,9 +943,8 @@ class SceneRevisionStore:
                 raise ValueError("Only doors/windows accept opening correction")
             structure = record.get("structure") or {}
             wall_id = structure.get("wall_id")
-            if wall_id not in {"x_min", "x_max", "y_min", "y_max"}:
-                raise ValueError("A frozen AABB wall assignment is required")
-            axis = 0 if wall_id.startswith("x_") else 1
+            wall = _structure_wall(state["room"], wall_id)
+            axis = wall["axis"]
             tangent = 1 - axis
             bounds = np.asarray(record["world_bounds"], dtype=np.float64)
             previous = bounds.copy()
@@ -840,9 +952,9 @@ class SceneRevisionStore:
             old_height = float(bounds[1, 2] - bounds[0, 2])
             old_center = float(bounds[:, tangent].mean())
             old_bottom = float(bounds[0, 2])
-            width = float(operation.get("world_width") or old_width)
-            center = float(operation.get("center_u") or old_center)
-            bottom = float(operation.get("bottom_z") or old_bottom)
+            width = float(operation["world_width"] if operation.get("world_width") is not None else old_width)
+            center = float(operation["center_u"] if operation.get("center_u") is not None else old_center)
+            bottom = float(operation["bottom_z"] if operation.get("bottom_z") is not None else old_bottom)
             if operation.get("top_z") is not None:
                 top = float(operation["top_z"])
             elif operation.get("bottom_z") is not None:
@@ -850,9 +962,8 @@ class SceneRevisionStore:
             else:
                 top = float(bounds[1, 2])
             height = top - bottom
-            if not np.isfinite([width, center, bottom, top]).all():
-                raise ValueError("Opening correction values must be finite")
-            room_bounds = np.asarray(state["room"]["floor_xy_bounds"], dtype=np.float64)
+            if not np.isfinite([width, center, bottom, top, height]).all() or width <= 0 or height <= 0:
+                raise ValueError("Opening dimensions must be finite and positive")
             room_height = float(state["room"]["height"])
             occluded_completion = operation.get("allow_occluded_completion") is True
             if occluded_completion:
@@ -868,19 +979,14 @@ class SceneRevisionStore:
                     or len(evidence_frames) < 2
                 ):
                     raise ValueError("Occluded window completion requires explicit top_z and two captured frames")
-            height_limit = 3.0 if occluded_completion else 1.5
-            if not 0.5 <= width / old_width <= 1.5 or not 0.6 <= height / old_height <= height_limit:
-                raise ValueError("Opening width/height correction exceeds bounded revision ratios")
-            if abs(center - old_center) > 0.4 or abs(bottom - old_bottom) > 0.4:
-                raise ValueError("Opening center/sill correction exceeds 0.4 m")
             if record["category"] == "door":
                 bottom = 0.0
                 top = height
             if bottom < -1e-6 or top > room_height + 1e-6 or bottom >= top:
                 raise ValueError("Corrected opening lies outside room height")
-            if center - width * 0.5 < room_bounds[0, tangent] or center + width * 0.5 > room_bounds[1, tangent]:
+            if center - width * 0.5 < wall["span"][0] - 1e-6 or center + width * 0.5 > wall["span"][1] + 1e-6:
                 raise ValueError("Corrected opening lies outside its wall span")
-            if record["category"] == "window" and bottom <= 0.05:
+            if record["category"] == "window" and bottom <= 0.0:
                 raise ValueError("A window must retain positive sill height")
             matrix = np.asarray(record["canonical_to_world"], dtype=np.float64)
             if operation.get("asset_rebuilt_to_target") is not True:
@@ -902,7 +1008,7 @@ class SceneRevisionStore:
                 "center_u": center,
                 "bottom_z": bottom,
                 "top_z": top,
-                "source": operation.get("source") or "bounded_multi_view_agent_estimate",
+                "source": operation.get("source") or "multi_view_agent_estimate",
                 "reason": operation.get("reason") or "Reconcile complete structure projection with multiple real frames",
                 "canonical_transform_policy": (
                     "unchanged_width_height_for_target_sized_rebuilt_asset"

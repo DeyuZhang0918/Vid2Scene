@@ -210,8 +210,15 @@ def _support_details(instance_id, relationships, placements):
     relationship = relationships.get(instance_id) or {}
     placement = placements.get(instance_id) or {}
     surface = placement.get("surface") or {}
-    return {
+    orientation = relationship.get("orientation_refinement") or {}
+    wall_id = relationship.get("wall_id")
+    if wall_id is None and orientation.get("orientation_applied") and not relationship.get("wall_binding_status"):
+        axis, side = orientation.get("wall_axis"), orientation.get("wall_side")
+        if axis in {"x", "y"} and side in {"min", "max"}:
+            wall_id = f"{axis}_{side}"
+    details = {
         "relationship": relationship.get("relationship"),
+        "wall_id": wall_id,
         "support_instance_id": relationship.get("support_instance_id"),
         "support_surface_id": relationship.get("support_surface_id") or surface.get("id"),
         "support_surface_part": relationship.get("support_surface_part") or surface.get("part"),
@@ -222,6 +229,91 @@ def _support_details(instance_id, relationships, placements):
         "confidence": relationship.get("confidence"),
         "placement": placement,
     }
+    if relationship.get("wall_binding_status"):
+        details["wall_binding_status"] = relationship["wall_binding_status"]
+    return details
+
+
+def apply_room_layout(state, layout, scene):
+    """Bind the exported shell's actual segment IDs into a scene state."""
+    from src.room_wall_segments import layout_wall_segments
+
+    footprint = np.asarray(layout.get("footprint_xy"), dtype=float)
+    height = float(layout["height"])
+    if footprint.ndim != 2 or footprint.shape[1] != 2 or len(footprint) < 4 \
+            or not np.isfinite(footprint).all() or not np.isfinite(height) or height <= 0:
+        raise ValueError("Invalid layout footprint or height")
+    segments = layout_wall_segments(layout, scene.graph.nodes_geometry)
+    world = {}
+    for name in ["floor", "ceiling", *(node for segment in segments for node in segment["nodes"])]:
+        transform, mesh = _node_world(scene, name)
+        world[name] = {"world_transform": transform.tolist(), "world_bounds": _node_bounds(mesh, transform).tolist()}
+    for segment in segments:
+        inward = np.asarray(segment["inward"])
+        axis = int(np.argmax(np.abs(inward)))
+        if not np.isclose(abs(inward[axis]), 1.):
+            raise ValueError(f"{segment['id']}: expected an axis-aligned exported wall")
+        inner_index = int(inward[axis] > 0)
+        if any(abs(world[name]["world_bounds"][inner_index][axis] - segment["start"][axis]) > .002
+               for name in segment["nodes"]):
+            raise ValueError(f"{segment['id']}: layout plane differs from the GLB")
+    state["room"].update(
+        wall_segments=segments, footprint_xy=footprint.tolist(), height=height, height_source=layout.get("height_source"),
+        floor_xy_bounds=[footprint.min(axis=0).tolist(), footprint.max(axis=0).tolist()],
+        nodes=world,
+    )
+
+
+def observed_contact_candidates(state, relationships):
+    from src.scene_structure_graph import component_id
+
+    objects = state["objects"]
+    candidates = {}
+    for source, record in relationships.items():
+        if source not in objects:
+            continue
+        for item in record.get("secondary_contacts") or []:
+            target = item.get("target_instance_id")
+            if target not in objects:
+                continue
+            pair = frozenset((source, target))
+            kind = item["type"]
+            hint = item.get("target_part_hint")
+            parts = objects[target].get("parts") or []
+            selected = item.get("target_component_id")
+            if selected and any(selected == component_id(target, part["name"]) for part in parts if part.get("name")):
+                target = selected
+            elif "target_component_id" not in item and hint:
+                key = re.sub(r"[^a-z0-9]", "", str(hint).lower())
+                names = [part["name"] for part in parts
+                         if re.sub(r"[^a-z0-9]", "", part["name"].lower()) == key]
+                if len(names) == 1:
+                    target = component_id(target, names[0])
+                elif kind != "leans_against":
+                    continue
+            if pair not in candidates or kind == "leans_against":
+                candidates[pair] = {"source": source, "target": target, "type": kind,
+                                    "enforcement": "observed", "evidence": item["evidence"]}
+                if "target_component_id" not in item and hint and target in objects:
+                    candidates[pair]["target_part_hint"] = hint
+    return list(candidates.values())
+
+
+def secondary_contact_candidates(scene_dir, state):
+    relationships = read_json(Path(scene_dir) / "instance_relationships.json", {}) or {}
+    inferred = observed_contact_candidates(state, relationships)
+
+    def key(edge):
+        return frozenset(edge[field].split("/", 1)[0] for field in ("source", "target"))
+
+    explicit = [edge for edge in state.get("secondary_contacts") or []
+                if edge.get("enforcement") == "required"
+                or (edge.get("evidence") or {}).get("source") != "relation_inference"]
+    covered = {key(edge) for edge in explicit}
+    inferred_pairs = {key(edge) for edge in inferred}
+    inferred.extend(edge for edge in state.get("secondary_contacts") or []
+                    if edge not in explicit and key(edge) not in inferred_pairs)
+    return explicit + [edge for edge in inferred if key(edge) not in covered]
 
 
 def _make_object(scene_dir, instance_id, kind, category, index, entry, nodes,
@@ -364,6 +456,16 @@ def build_scene_state(scene_dir):
         },
         "history": [],
     }
+    if wall.get("footprint_xy"):
+        apply_room_layout(state, {"footprint_xy": wall["footprint_xy"], "walls": wall["walls"],
+                                  "height": wall["height_m"], "height_source": wall.get("height_source")}, scene)
+    candidates = observed_contact_candidates(state, relationships)
+    if candidates:
+        from src.physical_contacts import assess_secondary_contacts, world_meshes
+
+        verified, issues = assess_secondary_contacts(state, world_meshes(scene), candidates)
+        state["secondary_contacts"] = verified
+        state["secondary_contact_issues"] = issues
     from src.scene_structure_graph import build_scene_structure_graph
     state["scene_structure_graph"] = build_scene_structure_graph(state)
     return state

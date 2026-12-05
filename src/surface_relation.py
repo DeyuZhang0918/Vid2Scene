@@ -68,6 +68,7 @@ def build_assignment_context(all_instances, relationships, optimal_frame_ids, ou
             "category": category,
             "support_instance_id": support_id,
             "support_category": support_category,
+            "proposed_support_component_id": relationship.get("proposed_support_component_id"),
             "confidence": relationship.get("confidence"),
             "annotated_image": os.path.join(output_path, "relations", f"{_safe_id(instance_id)}.jpg"),
             "support_program_path": _replacement_program(support_info)[0],
@@ -107,6 +108,8 @@ to choose the ONE surface on which each target physically rests.
 - Each target entry contains:
   - `instance_id`, `category`
   - `support_instance_id`, `support_category`
+  - `proposed_support_component_id`: optional part proposed from the original photo.
+    Check it against the current surface candidates, footprint and height before selecting a surface.
   - `target_bottom_z` (current bottom height in the room, metres) and target footprint area
   - `candidates`, each with `surface_id`, `part`, height `z`, footprint `area`,
     `compactness`, `overlap_ratio` with the target's bottom footprint,
@@ -147,11 +150,12 @@ def run_dsh_surface_assignment(all_instances, relationships, optimal_frame_ids,
     scene_path = stage_dir / "surface_candidates.json"
     scene_path.write_text(json.dumps(scene, indent=2, ensure_ascii=False))
     assignments_path = stage_dir / "assignments.json"
+    assignments_path.unlink(missing_ok=True)
     prompt = _prompt(scene_path, assignments_path, scene)
     result = dsh_runner.run(stage_dir, prompt, tag="surface_selection")
-    payload = {"ok": False, "dsh": {key: result[key] for key in (
+    payload = {"ok": False, "dsh": {key: result.get(key) for key in (
         "returncode", "completed", "timed_out", "elapsed_seconds", "session_id",
-        "tool_calls", "tool_errors", "events_path", "stderr_path")},
+        "tool_calls", "tool_errors", "events_path", "stderr_path", "backend", "model", "reasoning_effort")},
         "assignments": {}, "rejected": {}}
     if assignments_path.is_file():
         try:
@@ -195,6 +199,7 @@ def run_dsh_surface_assignment(all_instances, relationships, optimal_frame_ids,
                             "notes": loaded.get("notes")})
     payload_path = stage_dir / "validated_assignments.json"
     payload_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
-    print(f"[Stage 5] DSH surface assignments: {len(payload['assignments'])} accepted, "
+    label = "Codex" if result.get("backend") == "codex" else "DSH"
+    print(f"[Stage 5] {label} surface assignments: {len(payload['assignments'])} accepted, "
           f"{len(payload['rejected'])} rejected")
     return payload["assignments"]

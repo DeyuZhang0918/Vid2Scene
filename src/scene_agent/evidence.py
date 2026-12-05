@@ -7,7 +7,57 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from src.room_structure_generation import room_wall_specs
 from src.scene_agent.state import safe_id
+
+
+def floor_contact_views(scene_dir, record, gap, limit=4):
+    """Find captured views with room in the image around the projected object base."""
+    scene_dir = Path(scene_dir)
+    bounds = np.asarray(record["world_bounds"])
+    base_parts = [np.asarray(part["world_bounds"]) for part in record.get("parts") or []
+                  if part.get("world_bounds") and part["world_bounds"][0][2] <= bounds[0, 2] + 0.02]
+    base = np.stack(base_parts).mean(axis=(0, 1)) if base_parts else bounds.mean(axis=0)
+    base[2] = bounds[0, 2]
+    floor = base - np.array([0., 0., gap])
+    above = base + np.array([0., 0., min(0.2, (bounds[1, 2] - bounds[0, 2]) / 2)])
+    first = next(iter((scene_dir / "color").glob("*.jpg")), None)
+    if first is None:
+        return []
+    with Image.open(first) as image:
+        size = np.asarray(image.size)
+    ranked = []
+    for path in (scene_dir / "extrinsics").glob("*.txt"):
+        if not path.stem.isdecimal():
+            continue
+        real = scene_dir / "color" / f"{path.stem}.jpg"
+        intrinsic = scene_dir / "intrinsics" / f"{path.stem}.txt"
+        if not real.is_file() or not intrinsic.is_file():
+            continue
+        pose = np.loadtxt(path)
+        camera = np.stack([base, floor, above]) @ pose[:3, :3].T + pose[:3, 3]
+        if np.any(camera[:, 2] <= 0):
+            continue
+        pixels = camera @ np.loadtxt(intrinsic)[:3, :3].T
+        pixels = pixels[:, :2] / pixels[:, 2:]
+        relative = pixels / size
+        margin = float(np.minimum(relative, 1 - relative).min())
+        if margin < 0.01:
+            continue
+        score = min(margin, 0.15) + 0.12 / max(0.5, camera[0, 2])
+        ranked.append((score, {
+            "frame_id": int(path.stem), "real": str(real.resolve()),
+            "projected_base_xy": pixels[0].round(1).tolist(),
+            "projected_floor_xy": pixels[1].round(1).tolist(),
+        }))
+    ranked.sort(key=lambda item: (-item[0], item[1]["frame_id"]))
+    selected = []
+    for _, view in ranked:
+        if all(abs(view["frame_id"] - old["frame_id"]) >= 4 for old in selected):
+            selected.append(view)
+        if len(selected) == limit:
+            return selected
+    return (selected + [view for _, view in ranked if view not in selected])[:limit]
 
 
 def _structure_entry(scene_dir, instance_id):
@@ -27,15 +77,18 @@ def candidate_structure_frames(scene_dir, state, instance_id, limit=4):
         return []
     structure = record.get("structure") or {}
     wall_id = structure.get("wall_id")
-    if wall_id not in {"x_min", "x_max", "y_min", "y_max"}:
+    room = state.get("room") or {}
+    specs = room_wall_specs(room)
+    wall = specs.get(wall_id)
+    if wall is None:
         return []
     scene_dir = Path(scene_dir)
     bounds = np.asarray(record["world_bounds"], dtype=np.float64)
     points = np.asarray(list(itertools.product(*bounds.T)))
     center = bounds.mean(axis=0)
-    axis = 0 if wall_id.startswith("x_") else 1
-    inward = np.zeros(3)
-    inward[axis] = 1.0 if wall_id.endswith("min") else -1.0
+    inward = wall["inward"]
+    wall_center = center.copy()
+    wall_center[wall["axis"]] = wall["position"]
     with Image.open(scene_dir / "color" / "0.jpg") as image:
         width, height = image.size
     observations = {
@@ -55,6 +108,22 @@ def candidate_structure_frames(scene_dir, state, instance_id, limit=4):
         view_cos = float(offset @ inward / max(np.linalg.norm(offset), 1e-9))
         if view_cos <= 0:
             continue
+        if room.get("footprint_xy"):
+            direction = wall_center - camera_center
+            hidden = False
+            for other_id, other in specs.items():
+                axis = other["axis"]
+                if other_id == wall_id or abs(direction[axis]) <= 1e-9:
+                    continue
+                fraction = (other["position"] - camera_center[axis]) / direction[axis]
+                if not 0.0 < fraction < 1.0 - 1e-6:
+                    continue
+                hit = camera_center + direction * fraction
+                if other["span"][0] <= hit[1 - axis] <= other["span"][1] and 0 <= hit[2] <= room["height"]:
+                    hidden = True
+                    break
+            if hidden:
+                continue
         camera = points @ extrinsic[:3, :3].T + extrinsic[:3, 3]
         if np.any(camera[:, 2] <= 1e-6):
             continue

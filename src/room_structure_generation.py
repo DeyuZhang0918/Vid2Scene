@@ -1,4 +1,4 @@
-"""Closed door/window localization on frozen AABB room walls.
+"""Closed door/window localization on frozen room wall segments.
 
 The module uses camera rays rather than door/window depth. Every accepted
 observation is represented in a right-handed wall frame: local X follows the
@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from src.room_wall_segments import wall_segments as room_wall_segments
 
 STRUCTURE_CATEGORIES = ("door", "window")
 WALL_ORDER = ("x_min", "x_max", "y_min", "y_max")
@@ -59,34 +60,30 @@ def segment_room_structures(video_predictor, session_id, categories=STRUCTURE_CA
     return tracks, errors
 
 
-def build_wall_specs(room_bounds, wall_height):
-    """Return four wall frames with tangent, inward normal and local bounds."""
+def build_wall_specs(room_bounds, wall_height, wall_segments=None):
+    """Build finite wall frames, preserving the legacy rectangular convention."""
     lo, hi = [np.asarray(value, dtype=np.float64) for value in room_bounds]
-    if lo.shape != (2,) or hi.shape != (2,) or np.any(hi <= lo):
+    if lo.shape != (2,) or hi.shape != (2,) or not np.isfinite([lo, hi]).all() or np.any(hi <= lo):
         raise ValueError("Room bounds must contain two increasing 2D points")
-    if not np.isfinite(wall_height) or wall_height <= 0:
+    if wall_height is None or not np.isfinite(wall_height) or wall_height <= 0:
         raise ValueError("Wall height must be positive")
-    definitions = {
-        "x_min": (0, float(lo[0]), np.array([1.0, 0.0, 0.0])),
-        "x_max": (0, float(hi[0]), np.array([-1.0, 0.0, 0.0])),
-        "y_min": (1, float(lo[1]), np.array([0.0, 1.0, 0.0])),
-        "y_max": (1, float(hi[1]), np.array([0.0, -1.0, 0.0])),
-    }
+    segments = (room_wall_segments({"floor_xy_bounds": [lo, hi]}).values()
+                if wall_segments is None else wall_segments)
     up = np.array([0.0, 0.0, 1.0])
     specs = {}
-    for wall_id, (axis, position, inward) in definitions.items():
+    for segment in segments:
+        wall_id = segment["id"]
+        inward = np.array([*segment["inward"], 0.0])
+        axis = int(np.argmax(np.abs(inward)))
+        position = float(segment["start"][axis])
         tangent = np.cross(-inward, up)
         tangent /= np.linalg.norm(tangent)
         local_y = -inward
         origin = np.zeros(3)
         origin[axis] = position
         other_axis = 1 - axis
-        corners = []
-        for other in (lo[other_axis], hi[other_axis]):
-            point = origin.copy()
-            point[other_axis] = other
-            corners.append(point)
-        u_values = [float(point @ tangent) for point in corners]
+        span = sorted((segment["start"][other_axis], segment["end"][other_axis]))
+        u_values = [float(other * tangent[other_axis]) for other in span]
         specs[wall_id] = {
             "wall_id": wall_id,
             "axis": axis,
@@ -97,8 +94,18 @@ def build_wall_specs(room_bounds, wall_height):
             "local_y": local_y,
             "u_bounds": np.array([min(u_values), max(u_values)]),
             "z_bounds": np.array([0.0, float(wall_height)]),
+            "span": span,
+            "finite_layout": wall_segments is not None,
         }
     return specs
+
+
+def room_wall_specs(room):
+    """Read the frozen geometry from a revisioned or legacy scene state."""
+    bounds, height = room.get("floor_xy_bounds"), room.get("height")
+    if bounds is None or height is None:
+        return {}
+    return build_wall_specs(bounds, height, room.get("wall_segments"))
 
 
 def _mask_contour_pixels(mask, limit):
@@ -136,13 +143,15 @@ def _observe_mask(mask, frame_id, intrinsic, extrinsic, wall_specs, config):
     if len(pixels) < 3:
         return None
     center, directions = _camera_rays(pixels, intrinsic, extrinsic)
-    candidates = []
+    intersections = []
+    finite_layout = any(spec.get("finite_layout") for spec in wall_specs.values())
     tolerance = config.containment_tolerance
+    span_tolerance = 1e-6 if finite_layout else tolerance
     for wall_id, spec in wall_specs.items():
         normal = spec["inward"]
         denominator = directions @ normal
         plane_offset = float((spec["origin"] - center) @ normal)
-        valid_denominator = np.abs(denominator) >= config.min_ray_normal_component
+        valid_denominator = np.abs(denominator) >= (1e-8 if finite_layout else config.min_ray_normal_component)
         distance = np.full(len(directions), np.nan)
         distance[valid_denominator] = (
             plane_offset / denominator[valid_denominator]
@@ -155,11 +164,20 @@ def _observe_mask(mask, frame_id, intrinsic, extrinsic, wall_specs, config):
             & np.isfinite(distance)
             & (distance > 1e-6)
             & np.isfinite(points).all(axis=1)
-            & (u >= spec["u_bounds"][0] - tolerance)
-            & (u <= spec["u_bounds"][1] + tolerance)
+            & (u >= spec["u_bounds"][0] - span_tolerance)
+            & (u <= spec["u_bounds"][1] + span_tolerance)
             & (z >= -tolerance)
             & (z <= spec["z_bounds"][1] + tolerance)
         )
+        intersections.append((wall_id, valid, points, distance, denominator))
+    if finite_layout:
+        # Use the first hit on the room perimeter, including occluding returns.
+        nearest = np.min([np.where(valid, distance, np.inf)
+                          for _, valid, _, distance, _ in intersections], axis=0)
+    candidates = []
+    for wall_id, valid, points, distance, denominator in intersections:
+        if finite_layout:
+            valid &= (distance <= nearest + 1e-6) & (denominator <= -config.min_ray_normal_component)
         count = int(np.count_nonzero(valid))
         if count:
             candidates.append((count, float(np.median(np.abs(denominator[valid]))), wall_id, valid, points))
@@ -355,10 +373,12 @@ def public_structure_record(instance):
 
 def localize_room_structures(raw_tracks, intrinsics, extrinsics, room_bounds,
                              wall_height, config=None, segmentation_errors=None,
-                             exclusion_tracks=None, exclusion_overlap_threshold=0.5):
+                             exclusion_tracks=None, exclusion_overlap_threshold=0.5,
+                             wall_segments=None):
     """Project, fuse and deduplicate closed door/window tracks on known walls."""
     config = config or RoomStructureConfig()
-    wall_specs = build_wall_specs(room_bounds, wall_height)
+    wall_specs = build_wall_specs(room_bounds, wall_height, wall_segments)
+    wall_order = tuple(wall_specs)
     exclusions_by_frame = {}
     for object_category, object_instances in (exclusion_tracks or {}).items():
         for object_index, track in enumerate(object_instances):
@@ -414,9 +434,9 @@ def localize_room_structures(raw_tracks, intrinsics, extrinsics, room_bounds,
                 continue
             wall_counts = {
                 wall_id: sum(item["wall_id"] == wall_id for item in observations)
-                for wall_id in WALL_ORDER
+                for wall_id in wall_order
             }
-            wall_id = max(WALL_ORDER, key=lambda key: wall_counts[key])
+            wall_id = max(wall_order, key=lambda key: wall_counts[key])
             observations = [item for item in observations if item["wall_id"] == wall_id]
             if len(observations) < config.min_track_observations:
                 rejected.append({
@@ -552,7 +572,7 @@ def localize_room_structures(raw_tracks, intrinsics, extrinsics, room_bounds,
     accepted = [item for index, item in enumerate(candidates) if index not in conflicted]
     accepted.sort(key=lambda item: (
         STRUCTURE_CATEGORIES.index(item["category"]),
-        WALL_ORDER.index(item["wall_id"]),
+        wall_order.index(item["wall_id"]),
         (item["rect"][0] + item["rect"][1]) * 0.5,
     ))
     counters = {category: 0 for category in STRUCTURE_CATEGORIES}
@@ -598,6 +618,8 @@ def localize_room_structures(raw_tracks, intrinsics, extrinsics, room_bounds,
             for category in STRUCTURE_CATEGORIES if counters[category] == 0
         ],
     }
+    if wall_segments is not None:
+        report["wall_segments"] = wall_segments
     dedup_report = {
         "method": "same_category_wall_rectangle_union_find",
         "raw_track_counts": raw_counts,
@@ -631,15 +653,15 @@ def save_room_structure_reports(output_dir, report, dedup_report):
 
 
 def render_room_structures_preview(report, output_path, panel_size=(640, 400)):
-    """Draw the four accepted wall elevations in their local u/z frames."""
+    """Draw the accepted wall elevations in their local u/z frames."""
     width, height = panel_size
-    canvas = Image.new("RGB", (width * 2, height * 2), "white")
-    draw = ImageDraw.Draw(canvas)
     bounds = np.asarray(report["room_bounds"], dtype=np.float64)
     wall_height = float(report["wall_height"])
-    specs = build_wall_specs(bounds, wall_height)
+    specs = build_wall_specs(bounds, wall_height, report.get("wall_segments"))
+    canvas = Image.new("RGB", (width * 2, height * ((len(specs) + 1) // 2)), "white")
+    draw = ImageDraw.Draw(canvas)
     instances = report.get("instances") or []
-    for wall_index, wall_id in enumerate(WALL_ORDER):
+    for wall_index, wall_id in enumerate(specs):
         offset_x = (wall_index % 2) * width
         offset_y = (wall_index // 2) * height
         spec = specs[wall_id]

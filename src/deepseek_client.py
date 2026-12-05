@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 
 
 class DeepSeekClient:
+    backend = "deepseek"
+
     def __init__(self, model="deepseek-flash", timeout=300, max_retries=3):
         load_dotenv()
         self.api_key = os.environ.get("DEEPSEEK_API_KEY")
@@ -38,7 +40,7 @@ class DeepSeekClient:
             "image_url": {"url": f"data:image/jpeg;base64,{encoded}", "detail": "original"},
         }
 
-    def complete_json(self, system_prompt, user_prompt, images=None, max_tokens=4096):
+    def complete_json(self, system_prompt, user_prompt, images=None, max_tokens=4096, *, task=None):
         content = [{
             "type": "text",
             "text": user_prompt + "\nReturn only one valid JSON object.",

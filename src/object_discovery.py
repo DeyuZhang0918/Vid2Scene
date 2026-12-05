@@ -89,7 +89,7 @@ Output format: {{"new_categories": ["category"]}}."""
             system_prompt,
             user_prompt,
             images=[images[frame_id]],
-            max_tokens=1024,
+            max_tokens=1024, task="discovery",
         )
         new_categories = result.get("new_categories", [])
         if not isinstance(new_categories, list):

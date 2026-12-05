@@ -80,12 +80,21 @@ def main():
     intrinsics = np.stack([np.loadtxt(path) for path in intrinsic_paths])
     extrinsics = np.stack([np.loadtxt(path) for path in extrinsic_paths])
     room_bounds, wall_height = _bounds_and_height(scene_dir)
+    layout_path = scene_dir / "wall_material.json"
+    wall_material = json.loads(layout_path.read_text()) if layout_path.is_file() else {}
+    wall_segments = None
+    if wall_material.get("footprint_xy"):
+        wall_segments = [{key: wall[key] for key in ("id", "source", "start", "end", "inward")}
+                         for wall in wall_material["walls"]]
     from src.scene_scale import applied_scale
     geometry_scale = applied_scale(scene_dir)
     if geometry_scale != 1.0:
         extrinsics[:, :3, 3] /= geometry_scale
         room_bounds = tuple(np.asarray(bounds) / geometry_scale for bounds in room_bounds)
         wall_height /= geometry_scale
+        if wall_segments is not None:
+            wall_segments = [{**wall, **{key: (np.asarray(wall[key]) / geometry_scale).tolist()
+                                         for key in ("start", "end")}} for wall in wall_segments]
         print(f"[Structure replay] Converted metric inputs to reconstruction units with scale={geometry_scale}")
 
     import pickle
@@ -107,9 +116,16 @@ def main():
             pickle.dump(raw_tracks, file, protocol=pickle.HIGHEST_PROTOCOL)
     candidates, report, dedup = localize_room_structures(
         raw_tracks, intrinsics, extrinsics, room_bounds, wall_height,
-        config=RoomStructureConfig(), segmentation_errors=errors,
+        config=RoomStructureConfig(), segmentation_errors=errors, wall_segments=wall_segments,
     )
     masks, frame_ids, groups, generation_map = build_structure_generation_inputs(candidates)
+    if wall_segments is not None:
+        saved_map = json.loads((scene_dir / "structure_generation_map.json").read_text())["instances"]
+        def associations(records):
+            return {(record["category"], record["generation_index"]): sorted(record["source_track_ids"])
+                    for record in records}
+        if associations(saved_map) != associations(generation_map):
+            raise ValueError("Replayed wall-segment tracks do not match the original SAM3D inputs")
     (output_dir / "structure_generation_map.json").write_text(json.dumps({
         "size_source": "sam3d_complete_mesh", "instances": generation_map,
     }, indent=2))
@@ -126,9 +142,9 @@ def main():
     attach_structure_candidates(structure_generated, groups)
     structure_generated, masks, frame_ids, mesh_report = deduplicate_structure_assets(
         structure_generated, masks, frame_ids, enabled=not args.disable_mesh_dedup,
-        wall_height=wall_height,
+        wall_height=wall_height, wall_segments=wall_segments,
     )
-    instances, rejected = constrain_structure_assets(structure_generated, wall_height)
+    instances, rejected = constrain_structure_assets(structure_generated, wall_height, wall_segments)
     dedup["post_sam3d_mesh"] = mesh_report
     dedup["instances_after"] = {
         category: sum(instance["category"] == category for instance in instances)

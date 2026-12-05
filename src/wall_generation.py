@@ -59,21 +59,25 @@ def _make_wall_piece(bounds, material, tile_size, name):
 def _validate_opening(opening, wall_id, horizontal_extent, height):
     if opening.get('wall_id') != wall_id:
         return None
-    horizontal = np.asarray(opening.get('horizontal_bounds'), dtype=np.float64)
-    vertical = np.asarray(opening.get('vertical_bounds'), dtype=np.float64)
+    horizontal = np.array(opening.get('horizontal_bounds'), dtype=np.float64)
+    vertical = np.array(opening.get('vertical_bounds'), dtype=np.float64)
     if horizontal.shape != (2,) or vertical.shape != (2,):
         raise ValueError(f"Invalid opening bounds for {opening.get('structure_id')}")
     if not np.isfinite(horizontal).all() or not np.isfinite(vertical).all():
         raise ValueError(f"Non-finite opening bounds for {opening.get('structure_id')}")
-    if (
-        horizontal[0] < horizontal_extent[0] - 1e-6
-        or horizontal[1] > horizontal_extent[1] + 1e-6
-        or vertical[0] < -1e-6
-        or vertical[1] > height + 1e-6
-        or horizontal[1] - horizontal[0] <= 1e-6
-        or vertical[1] - vertical[0] <= 1e-6
-    ):
-        raise ValueError(f"Opening lies outside {wall_id}: {opening}")
+    tolerance = 1e-6
+    for bounds, extent in ((horizontal, horizontal_extent), (vertical, (0.0, height))):
+        lower, upper = extent
+        if bounds[0] < lower - tolerance or bounds[1] > upper + tolerance:
+            raise ValueError(f"Opening lies outside {wall_id}: {opening}")
+        # A door on the floor can acquire a near-zero offset during metric scaling.
+        # Snap accepted limits before using them as wall-grid cuts.
+        if abs(bounds[0] - lower) <= tolerance:
+            bounds[0] = lower
+        if abs(bounds[1] - upper) <= tolerance:
+            bounds[1] = upper
+        if bounds[1] - bounds[0] <= tolerance:
+            raise ValueError(f"Opening lies outside {wall_id}: {opening}")
     return {
         'structure_id': opening.get('structure_id'),
         'wall_id': wall_id,

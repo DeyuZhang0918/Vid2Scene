@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image as PilImage, ImageDraw
 
-from src.replacement.dsh_runner import DshRunner
+from src.agent_backend import CODEX_MODEL, CODEX_REASONING, make_runner
 from src.replacement.front_view import SeedreamFrontView, prepare_reference
 from src.replacement.sand3d_asset import (
     bake_into_sam3d,
@@ -74,6 +74,8 @@ class ReplacementConfig:
     model_timeout: int = 1320
     max_attempts: int = 3
     bbox_tolerance: float = 0.10
+    agent_backend: str = "deepseek"
+    codex_bin: str = "codex"
     dsh_bin: str = "dsh"
     dsh_permission_mode: str = "workspace-write"
     dsh_reasoning_effort: str = "max"
@@ -440,15 +442,22 @@ def _selected_front_from_attempt(front_generator, generation, job_dir, dsh_resul
         selection = json.loads(selection_path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Missing or invalid front_view_selection.json: {exc}") from exc
-    selected = front_generator.select_candidate(generation, selection, str(selection_path))
+    required = _required_front_images(generation)
+    if dsh_result.get("backend") == "codex":
+        observed = set(dsh_result.get("evidence_reads") or [])
+    else:
+        observed = _read_image_calls(dsh_result.get("events_path"), job_dir)
+    missing = [path for path in required if path and os.path.realpath(path) not in observed]
+    if missing:
+        raise ValueError(f"Missing audited image reads: {missing}")
+    return front_generator.select_candidate(generation, selection, str(selection_path))
+
+
+def _required_front_images(generation):
     required = [candidate["path"] for candidate in generation["candidates"]]
     inputs = generation["metadata"]["input_images"]
     required.extend([inputs["cutout"], inputs.get("reference_crop")])
-    observed = _read_image_calls(dsh_result.get("events_path"), job_dir)
-    missing = [path for path in required if path and os.path.realpath(path) not in observed]
-    if missing:
-        raise ValueError(f"DSH did not call read_image for every selection input: {missing}")
-    return selected
+    return required
 
 
 def _update_front_record(record, front, sam3_images, reference, job_dir, category, instance_id):
@@ -515,7 +524,24 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
         slug = re.sub(r"[^a-z0-9]+", "_", category.lower()).strip("_") or "object"
         record["slug"] = slug
         cached_artifacts = _summarize_agent_artifacts(job_dir, slug)
-        if front.get("path") and cached_artifacts["glb_exists"] and cached_artifacts["program_exists"]:
+        provenance_path = job_dir / "agent_asset.json"
+        provenance = {"backend": config.agent_backend}
+        if config.agent_backend == "codex":
+            provenance.update(
+                model=CODEX_MODEL, reasoning_effort=CODEX_REASONING,
+                target_size=_target_dims_mm(target),
+                evidence_sha256=[SeedreamFrontView._file_sha256(path)
+                                 for path in _required_front_images(generation) if path],
+            )
+        try:
+            cached_provenance = json.loads(provenance_path.read_text())
+        except (OSError, ValueError):
+            cached_provenance = {"backend": "deepseek"}
+        current_provenance = dict(provenance)
+        if config.agent_backend == "codex":
+            current_provenance["selection_sha256"] = (front.get("metadata") or {}).get("selection_sha256")
+        if (cached_provenance == current_provenance and front.get("path")
+                and cached_artifacts["glb_exists"] and cached_artifacts["program_exists"]):
             try:
                 cached_validation, _ = _validate_glb_against_target(
                     cached_artifacts["glb_path"], target, config.bbox_tolerance,
@@ -539,18 +565,23 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
         attempts = []
         retry_hint = None
         accepted = None
-        attempt_effort = config.dsh_reasoning_effort
+        attempt_effort = CODEX_REASONING if config.agent_backend == "codex" else config.dsh_reasoning_effort
         model_timeout = getattr(config, "model_timeout", config.timeout)
         for attempt in range(config.max_attempts):
             prompt = _dsh_prompt(
                 category, target, job_dir, config.sand3d_root, generation, retry_hint=retry_hint,
             )
             dsh_started = time.time()
-            runner = DshRunner(
-                dsh_bin=config.dsh_bin, permission_mode=config.dsh_permission_mode,
+            runner = make_runner(
+                config.agent_backend, codex_bin=config.codex_bin, dsh_bin=config.dsh_bin, permission_mode=config.dsh_permission_mode,
                 reasoning_effort=attempt_effort, timeout=model_timeout,
             )
-            dsh_result = runner.run(job_dir, prompt, tag=f"dsh_attempt{attempt}")
+            agent_inputs = {}
+            prefix = "dsh"
+            if config.agent_backend == "codex":
+                prefix = "codex"
+                agent_inputs["read_evidence"] = [*_required_front_images(generation), job_dir / "sam3_mask_overlay.jpg"]
+            dsh_result = runner.run(job_dir, prompt, tag=f"{prefix}_attempt{attempt}", **agent_inputs)
             selection_error = None
             try:
                 front = _selected_front_from_attempt(front_generator, generation, job_dir, dsh_result)
@@ -586,8 +617,8 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
             if selection_error:
                 retry_hint = f"Candidate selection was not accepted: {selection_error}"
             elif dsh_result.get("timed_out"):
-                next_effort = lower_reasoning_effort(attempt_effort)
-                attempt_effort = next_effort
+                if config.agent_backend != "codex":
+                    attempt_effort = lower_reasoning_effort(attempt_effort)
                 retry_hint = (
                     f"The previous attempt timed out after {model_timeout} s. Repeat the concise "
                     "candidate comparison, write the selection JSON immediately, then build a "
@@ -610,6 +641,9 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
             record["timings"]["total"] = round(time.time() - started, 2)
             return record
         record["status"] = "asset_ready"
+        if config.agent_backend == "codex":
+            provenance["selection_sha256"] = front["metadata"]["selection_sha256"]
+        provenance_path.write_text(json.dumps(provenance, indent=2))
         record["accepted"] = accepted
         record["accepted"]["glb_validation"].pop("parts", None)
         record["timings"]["total"] = round(time.time() - started, 2)

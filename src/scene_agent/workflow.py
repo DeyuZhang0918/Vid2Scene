@@ -15,27 +15,44 @@ from pathlib import Path
 
 from PIL import Image
 
-from src.deepseek_client import DeepSeekClient
-from src.replacement.dsh_runner import DshRunner
+from src.agent_backend import make_json_client, make_runner
+from src.physical_contacts import contact_target_parts
+from src.room_wall_segments import wall_segments
 from src.replacement.instance_replacer import (
     _summarize_agent_artifacts,
     _validate_glb_against_target,
     _write_run_wrapper,
 )
-from src.scene_agent.evaluate import _frame_for_object, validate_revision
+from src.scene_agent.evaluate import _frame_for_object, has_current_physics, validate_revision
 from src.scene_agent.evidence import (
     candidate_structure_frames,
     candidate_views,
+    floor_contact_views,
     write_candidate_evidence,
 )
-from src.scene_agent.revisions import SceneRevisionStore
-from src.scene_agent.placement import placement_operation
-from src.scene_agent.state import read_json, referenced_path, safe_id, write_json_atomic
+from src.scene_agent.placement import (
+    FLOOR_RELATIONSHIPS,
+    FLOOR_SUPPORT_TOLERANCE_M,
+    UNRESOLVED_RELATIONSHIPS,
+    floor_support_gap,
+    placement_operation,
+)
+from src.scene_agent.removal import removal_evidence, removal_retained_evidence, run_removal_verifier
+from src.scene_agent.revisions import RevisionOperationError, SceneRevisionStore
+from src.scene_agent.state import read_json, referenced_path, safe_id, secondary_contact_candidates, write_json_atomic
 from src.scene_agent.texturing import TEXTURE_CATEGORIES
 from src.scene_structure_graph import build_scene_structure_graph, scene_structure_for_object
 
 
 ROOT = Path(__file__).resolve().parents[2]
+PHYSICS_REVIEW = """Use physics_comparisons to distinguish blocking regressions from inherited,
+improved or resolved violations. Improved and inherited entries can remain in physics_after.
+Record remaining penetration or wall overlap as a residual issue. Its presence alone is
+compatible with accepting an overall improvement that fits the captures.
+Check primary support and any visually evidenced lean against the before/after views.
+For a floor_support change, inspect the cited real views and corresponding before/after
+comparisons. Confirm floor support fits the captured object and set placement_improved only
+if the new relation and placement are supported by the images."""
 
 
 @dataclass
@@ -48,6 +65,8 @@ class SceneAgentConfig:
     modeling_effort: str = "max"
     critic_effort: str = "high"
     verifier_effort: str = "high"
+    agent_backend: str = "deepseek"
+    codex_bin: str = "codex"
     dsh_bin: str = "dsh"
     dsh_permission_mode: str = "workspace-write"
     sand3d_root: str = "/mnt/d/sand3d"
@@ -73,6 +92,23 @@ def _object_brief(scene_dir, state, instance_id, render_manifest=None):
     if render_manifest and frame_id is not None:
         rendered = next((entry for entry in render_manifest.get("frames") or [] if entry["frame_id"] == frame_id), None)
     structure_graph = state.get("scene_structure_graph") or build_scene_structure_graph(state)
+    contact_proposals = []
+    for edge in secondary_contact_candidates(scene_dir, state):
+        source_id, target_id = (edge[field].split("/", 1)[0] for field in ("source", "target"))
+        if instance_id not in {source_id, target_id} or edge["type"] != "leans_against":
+            continue
+        target = state["objects"].get(target_id)
+        parts = []
+        if target:
+            _, _, part_name = edge["target"].partition("/")
+            if part_name or edge.get("target_part_hint"):
+                parts = contact_target_parts(target, part_name or edge["target_part_hint"])
+        frame = (edge.get("evidence") or {}).get("frame_id")
+        real = Path(scene_dir) / "color" / f"{frame}.jpg"
+        contact_proposals.append({
+            **edge, "captured_evidence": str(real.resolve()) if real.is_file() else None,
+            "target_parts": [{"name": part["name"], "world_bounds": part["world_bounds"]} for part in parts],
+        })
     return {
         "instance_id": instance_id,
         "uuid": record["uuid"],
@@ -88,6 +124,7 @@ def _object_brief(scene_dir, state, instance_id, render_manifest=None):
             }
         },
         "scene_structure": scene_structure_for_object(structure_graph, instance_id),
+        "lean_evidence": contact_proposals,
         "target": asset.get("target"),
         "reference_texture": asset.get("reference_texture"),
         "program": _absolute(referenced_path(scene_dir, asset.get("program"))),
@@ -110,7 +147,8 @@ def _object_brief(scene_dir, state, instance_id, render_manifest=None):
 
 
 def _runner(config, effort, timeout=None):
-    return DshRunner(
+    return make_runner(
+        config.agent_backend, codex_bin=config.codex_bin,
         dsh_bin=config.dsh_bin,
         permission_mode=config.dsh_permission_mode,
         reasoning_effort=effort,
@@ -139,6 +177,9 @@ scene_structure.primary_relation to check its supported_by/attached_to target at
 named component, but do not invent a relation for unresolved or object_fallback evidence.
 Incomplete SAM3
 masks, glass and occlusion are limitations to record, not proof that the object is false.
+For furniture with visible evidence of a duplicate track or false detection, use
+segmentation_review and describe the physical object or surface actually visible.
+Use transform_review when a distinct real object has the wrong position or orientation.
 For doors/windows also inspect closed-frame construction, sill, wall relationship and
 whether exterior scenery has been turned into excessive solid depth. For every structure,
 inspect multiview_evidence.contact_sheet and all candidate_views comparisons, not only the
@@ -228,7 +269,7 @@ def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config
     direct_errors = {}
     if error is not None:
         assessments, direct_errors = _direct_critic_fallback(
-            scene_dir, state, instance_ids, render_manifest, job_dir,
+            scene_dir, state, instance_ids, render_manifest, job_dir, config,
         )
         if len(assessments) == len(instance_ids):
             error = None
@@ -241,8 +282,9 @@ def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config
     }
 
 
-def _direct_critic_fallback(scene_dir, state, instance_ids, render_manifest, job_dir):
-    client = DeepSeekClient(timeout=300, max_retries=2)
+def _direct_critic_fallback(scene_dir, state, instance_ids, render_manifest, job_dir, config):
+    client = make_json_client(config.agent_backend, job_dir / "direct_calls",
+                              codex_bin=config.codex_bin, timeout=300, max_retries=2)
     assessments = {}
     errors = {}
     for instance_id in instance_ids:
@@ -296,12 +338,13 @@ For structures, the first image is the real multiview contact sheet and followin
 Severity 0 good, 1 minor, 2 visible quality problem, 3 severe/structural.
 Use recommended_action none, rebuild_asset, rebuild_asset_with_depth, segmentation_review, or transform_review.
 Distinguish incomplete SAM3 evidence from procedural shape/material errors. Do not reject glass, occlusion or partial masks by themselves.
+Use segmentation_review for furniture with positive evidence of a duplicate or false detection.
 Return one JSON object with keys instance_id, severity (integer), issues (list of {{code,description}}),
 recommended_action, confidence (0..1), observation. For severity 0, issues may be empty.
 Do not include evidence paths; the caller records exactly which images were supplied.
 """
         try:
-            payload = client.complete_json(system, user, images=images, max_tokens=2200)
+            payload = client.complete_json(system, user, images=images, max_tokens=2200, task="critic")
             entry = payload.get("assessment") or payload
             if isinstance(entry, dict) and isinstance(entry.get("assessments"), list):
                 entry = entry["assessments"][0]
@@ -332,7 +375,7 @@ def _geometry_assessments(scene_dir, state, validation):
                 "evidence": ["deterministic_geometry_validation"],
             }
     source_report = read_json(Path(scene_dir) / "room_bounds_estimate.json", {}) or {}
-    sources = source_report.get("sides") or {}
+    sources = {} if (state.get("room") or {}).get("footprint_xy") else (source_report.get("sides") or {})
     for issue in (validation.get("physics") or {}).get("issues") or []:
         blocking = bool(issue.get("blocking"))
         if not blocking and issue.get("code") != "physics_object_interpenetration":
@@ -369,11 +412,46 @@ def _geometry_assessments(scene_dir, state, validation):
                     entry["physics"] = previous["physics"]
                     entry["recommended_action"] = previous["recommended_action"]
             result[instance_id] = entry
+    placement_evidence = {}
+    for instance_id, record in state["objects"].items():
+        gap = floor_support_gap(state, record)
+        relationship = (record.get("support") or {}).get("relationship")
+        if (gap is not None and FLOOR_SUPPORT_TOLERANCE_M < abs(gap)
+                and relationship in UNRESOLVED_RELATIONSHIPS | FLOOR_RELATIONSHIPS):
+            placement_evidence[instance_id] = [{
+                "code": "review_floor_support", "floor_gap_m": gap,
+                "description": "Review the captured object base and the proposed floor support.",
+            }]
+    verified_leans = {
+        (edge["source"], edge["target"].split("/", 1)[0])
+        for edge in state.get("secondary_contacts") or []
+        if edge["type"] == "leans_against" and edge.get("resolution") == "verified"
+        and edge.get("enforcement") != "required"
+    }
+    for edge in secondary_contact_candidates(scene_dir, state):
+        source = edge["source"]
+        if (edge["type"] != "leans_against" or edge.get("enforcement") != "observed"
+                or source not in state["objects"]
+                or (source, edge["target"].split("/", 1)[0]) in verified_leans):
+            continue
+        placement_evidence.setdefault(source, []).append({
+            "code": "review_leaning_contact",
+            "description": "Review the captured evidence for lateral contact while preserving primary support.",
+            "target": edge["target"], "target_part_hint": edge.get("target_part_hint"),
+        })
+    for instance_id, issues in placement_evidence.items():
+        entry = result.setdefault(instance_id, {
+            "instance_id": instance_id, "severity": 2, "issues": [],
+            "recommended_action": "transform_review", "confidence": 0.7,
+            "evidence": ["deterministic_geometry_validation"],
+        })
+        entry["placement_diagnostics"] = True
+        entry["issues"].extend(issues)
     return result
 
 
-def _merge_assessment(geometric, visual):
-    """Keep blocking physics actionable even when the visual critic disagrees."""
+def _merge_assessment(geometric, visual, *, allow_removal=False):
+    """Preserve physics priority and review suspected false furniture detections."""
     merged = dict(geometric)
     merged["issues"] = list(visual.get("issues") or []) + [
         issue for issue in geometric.get("issues") or []
@@ -386,7 +464,10 @@ def _merge_assessment(geometric, visual):
     merged["severity"] = max(
         int(geometric.get("severity", 0)), int(visual.get("severity", 0)),
     )
-    if geometric.get("physics"):
+    if allow_removal and visual.get("recommended_action") == "segmentation_review" and visual.get("severity", 0) >= 2:
+        merged["recommended_action"] = "segmentation_review"
+        merged["confidence"] = visual.get("confidence", 0.0)
+    elif geometric.get("physics") or geometric.get("placement_diagnostics"):
         merged["recommended_action"] = geometric["recommended_action"]
         merged["confidence"] = max(
             float(geometric.get("confidence", 0.0)), float(visual.get("confidence", 0.0)),
@@ -452,6 +533,10 @@ multiview/candidate_frames.jpg exists, inspect it, its per-frame projections and
 candidate_*_comparison.jpg before editing. Reconcile the asset across those views; the
 original SAM-optimal frame is only one evidence source, and projected model boxes do
 not prove that the real structure is unclipped.
+If floor_contact_*.jpg is present, inspect those real views and the floor repair in
+issues.json. The Coordinator seats the rebuilt asset using its actual bottom.
+Keep the ground contact credible and preserve the parts whose height already matches
+the captured views. Use the named assembly and the reviewed target size.
 
 The canonical target is Z-up, front -Y, millimetres:
 W x D x H = {dims[0]:.1f} x {dims[1]:.1f} x {dims[2]:.1f}.
@@ -490,7 +575,7 @@ Report remaining differences honestly. Do not edit pipeline/state/revision files
 
 
 def _run_modeler(scene_dir, state, assessment, run_workspace, render_manifest, config,
-                 depth=None, target_override=None):
+                 depth=None, target_override=None, *, floor_contact_images=()):
     instance_id = assessment["instance_id"]
     record = state["objects"][instance_id]
     asset = record.get("asset") or {}
@@ -515,6 +600,9 @@ def _run_modeler(scene_dir, state, assessment, run_workspace, render_manifest, c
     for index, source in enumerate(brief["asset_views"]):
         if Path(source).is_file():
             shutil.copy2(source, workspace / f"current_view{index}.png")
+    for source in floor_contact_images:
+        path = Path(source)
+        shutil.copy2(path, workspace / f"floor_contact_{path.name}")
     if record["kind"] == "structure":
         write_candidate_evidence(scene_dir, state, instance_id, workspace / "multiview")
         for view in brief.get("candidate_views") or []:
@@ -528,7 +616,7 @@ def _run_modeler(scene_dir, state, assessment, run_workspace, render_manifest, c
         target.update(copy.deepcopy(target_override))
         write_json_atomic(workspace / "dimension_correction.json", {
             "previous": asset["target"], "requested": target,
-            "reason": "Bounded Planner size correction; rebuild proportions in sand3d rather than stretching the final mesh.",
+            "reason": "Planner size correction using rebuilt sand3d proportions.",
         })
     write_json_atomic(workspace / "target.json", target)
     write_json_atomic(workspace / "issues.json", assessment)
@@ -588,23 +676,40 @@ def _operation_for_model(result):
 
 
 def _placement_prompt(payload_path, output_path):
-    return f"""You are a bounded physical-placement Planner in a scene reconstruction team.
+    return f"""You are a physical-placement Planner in a scene reconstruction team.
 Read {payload_path}, inspect the listed real/captured comparison images for this object,
 and diagnose the reported actual-mesh physics issue. An AABB broad-phase hit is not the
 final collision result; use the supplied depth, witnesses, support and mesh limitations.
-Distinguish object transform error, wrong asset size, wrong fallback room boundary,
-legitimate contact, and insufficient evidence. Do not assume the object must be moved.
+Distinguish a wrong or unresolved support relation, object transform error, wrong asset size,
+wrong fallback room boundary, legitimate contact, and insufficient evidence.
+For a possible floor support repair, inspect floor_contact_views, including the actual base,
+where possible. Projected points locate the area to inspect. A small gap in the reconstruction
+does not establish what supports the real object.
+Review lean_evidence when present. The primary support still carries the object. Check whether
+the named side/back component actually braces it above the base. Plan a translation,
+rotation or asset repair with visual evidence. Preserve a valid primary support and leave
+unconfirmed contact as a hypothesis. Deep interpenetration is a separate defect.
 For structures inspect the real multiview images, not just the current model box or
 SAM-optimal crop. Occlusion may truncate a window, but wood trim and outdoor scenery
 must not become a deep solid box. Work in the supplied metric Z-up coordinate system.
 
 Write {output_path} with one JSON object:
-{{"action":"transform|resize|axis_permutation|room|structure|none","translation":[0.0,0.0,0.0],"yaw_degrees":0.0,"target":{{"width":0.0,"depth":0.0,"height":0.0}},"wall_side":"x_min|x_max|y_min|y_max","move_attached_structures":false,"opening":{{"world_width":0.0,"world_height":0.0,"center_u":0.0,"bottom_z":0.0,"top_z":0.0}},"depth":0.12,"interior_projection":0.04,"allow_occluded_completion":false,"rationale":"cause and why this bounded repair is supported","evidence":["absolute image paths actually inspected"]}}
+{{"action":"floor_support|transform|resize|axis_permutation|room|structure|none","translation":[0.0,0.0,0.0],"roll_degrees":0.0,"pitch_degrees":0.0,"yaw_degrees":0.0,"target":{{"width":0.0,"depth":0.0,"height":0.0}},"wall_side":"x_min|x_max|y_min|y_max","move_attached_structures":false,"opening":{{"world_width":0.0,"world_height":0.0,"center_u":0.0,"bottom_z":0.0,"top_z":0.0}},"depth":0.12,"interior_projection":0.04,"allow_occluded_completion":false,"rationale":"cause and evidence for the repair","evidence":["absolute image paths actually inspected"]}}
 Choose only one action and fill fields relevant to it.
-- transform: at most 0.5 m XY, 0.15 m free Z and +/-30 degrees yaw. Floor/supported
-  objects must keep Z=0 in this proposal; support tools will restore their contact.
-- resize: absolute canonical metres, each axis within 0.70..1.30 of the current target.
-  The Modeler will rebuild sand3d proportions; never recommend arbitrary mesh stretching.
+- floor_support: for an unresolved or existing floor relation. Cite a listed real color
+  frame and explain why it supports a floor relation. The tool moves the actual mesh bottom
+  to the floor. Leave horizontal position and rotation for a separate repair.
+  If a rigid snap would displace parts that already align in the captured views, you may
+  also supply a valid resize target for a sand3d rebuild in the same candidate. Describe
+  what to extend or shorten so the rebuilt object keeps those parts at the observed height.
+  Otherwise omit target. Use the current metric world bounds and canonical target to
+  account for the object's scale.
+  Use none when the object's identity or support is still uncertain.
+- transform: finite XYZ displacement in world metres. Roll, pitch and yaw rotate about
+  world X, Y and Z in that order around the object's center before translation. Include
+  tilt when the captured relation supports it. Objects on a named surface are reseated.
+- resize: positive absolute canonical dimensions in metres. The Modeler rebuilds the
+  sand3d proportions. Use the captured views and room geometry to justify the size.
 - axis_permutation: only for a pillow/cushion whose canonical up-axis is demonstrably
   wrong. Swap depth and height while preserving width and every dimension's magnitude.
 - room: only a wall side explicitly marked floor_fallback in room_sides can move outward.
@@ -613,15 +718,13 @@ Choose only one action and fill fields relevant to it.
   with preserved projection and rebuilt openings.
 - structure: for doors/windows only. Give absolute world opening width, height, tangent
   center_u, bottom_z and top_z, plus total depth and interior_projection. center_u is X
-  for a y-wall and Y for an x-wall. Ordinary width/height ratios are bounded to 0.50..1.50
-  and 0.60..1.50. A visibly occluded window may use height ratio up to 3.0 only with
+  for a y-wall and Y for an x-wall. For occluded-window completion use
   allow_occluded_completion=true, explicit top_z and at least two distinct color/<id>.jpg
-  evidence frames showing the more complete outline. Keep the opening inside its wall.
-  Use a thin frame/jamb depth (normally 0.10..0.16 for a window), not exterior scenery.
-  interior_projection is normally 0.04. The Coordinator rebuilds the sand3d asset and
-  the wall opening; do not recommend unsupported free transforms or opaque geometry.
+  views showing the more complete outline. The opening must fit its wall. Use the observed
+  jamb and the wall thickness to choose depth and interior_projection so the assembly spans
+  the wall. The Coordinator rebuilds the asset and the opening together.
 - none: use when contact is legitimate, evidence is contradictory, a SAM wall would need
-  unsupported movement, or no bounded repair is justified. Never invent a repair to pass.
+  unsupported movement, or no repair is justified. Never invent a repair to pass.
 Cite only real paths from the payload and actually inspect them. Do not edit scene state,
 assets, GLBs or any file other than the requested decision JSON.
 """
@@ -633,7 +736,8 @@ def _run_placement_task(scene_dir, state, assessment, run_workspace, render_mani
     workspace = run_workspace / safe_id(instance_id) / "placement"
     workspace.mkdir(parents=True, exist_ok=True)
     source_report = read_json(Path(scene_dir) / "room_bounds_estimate.json", {}) or {}
-    attached = {side: [] for side in ("x_min", "x_max", "y_min", "y_max")}
+    room = state.get("room") or {}
+    attached = {side: [] for side in wall_segments(room)}
     for object_id, item in state["objects"].items():
         side = (item.get("structure") or {}).get("wall_id")
         if side in attached:
@@ -641,12 +745,21 @@ def _run_placement_task(scene_dir, state, assessment, run_workspace, render_mani
     payload = {
         "object": _object_brief(scene_dir, state, instance_id, render_manifest),
         "assessment": assessment,
-        "room": state.get("room"), "room_sides": source_report.get("sides") or {},
+        "room": room, "room_sides": {} if room.get("footprint_xy") else (source_report.get("sides") or {}),
         "support_graph": state.get("support_graph"),
         "attached_structures_by_side": attached,
         "coordinate_system": state.get("coordinate_system"),
         "length_unit": state.get("length_unit"),
     }
+    gap = floor_support_gap(state, record)
+    if gap is not None and (record.get("support") or {}).get("relationship") in (
+        UNRESOLVED_RELATIONSHIPS | FLOOR_RELATIONSHIPS
+    ):
+        payload["floor_contact_views"] = floor_contact_views(scene_dir, record, gap)
+        frame_id = _frame_for_object(scene_dir, record)
+        original = Path(scene_dir) / "color" / f"{frame_id}.jpg"
+        if original.is_file() and all(view["frame_id"] != frame_id for view in payload["floor_contact_views"]):
+            payload["floor_contact_views"].append({"frame_id": frame_id, "real": str(original.resolve())})
     payload_path = workspace / "planner_input.json"
     output_path = workspace / "placement_decision.json"
     write_json_atomic(payload_path, payload)
@@ -669,23 +782,39 @@ def _run_placement_task(scene_dir, state, assessment, run_workspace, render_mani
         )
     ):
         raise ValueError("Planner repair must cite existing evidence images inside this scene")
+    if decision.get("action") == "floor_support" and not (
+        {str(Path(path).resolve()) for path in evidence}
+        & {view["real"] for view in payload.get("floor_contact_views") or []}
+    ):
+        raise ValueError("Planner floor repair must cite a listed captured view")
     operation = placement_operation(scene_dir, state, assessment, decision, source_report)
     if operation is None:
         return {
             "instance_id": instance_id, "status": "skipped", "reason": decision.get("rationale"),
             "dsh": dsh, "planner_decision": decision,
         }
-    if operation["op"] in {"set_asset_dimensions", "set_asset_axis_permutation", "set_structure_geometry"}:
+    operations = [operation]
+    model_operation = operation
+    if operation["op"] == "set_floor_support" and decision.get("target") is not None:
+        model_operation = placement_operation(scene_dir, state, assessment, {**decision, "action": "resize"}, source_report)
+        operations.append(model_operation)
+    if model_operation["op"] in {"set_asset_dimensions", "set_asset_axis_permutation", "set_structure_geometry"}:
         model_assessment = copy.deepcopy(assessment)
         model_assessment["planner_decision"] = decision
         model_assessment["recommended_action"] = "rebuild_asset"
+        floor_images = []
+        if operation["op"] == "set_floor_support":
+            allowed = {view["real"] for view in payload["floor_contact_views"]}
+            floor_images = sorted(allowed & {str(Path(path).resolve()) for path in evidence})
+            model_assessment["floor_support_gap_m"] = gap
         result = _run_modeler(
             scene_dir, state, model_assessment, run_workspace / "asset", render_manifest,
-            config, depth=operation.get("depth"),
-            target_override=operation.get("target") or operation.get("asset_target"),
+            config, depth=model_operation.get("depth"),
+            target_override=model_operation.get("target") or model_operation.get("asset_target"),
+            floor_contact_images=floor_images,
         )
         if result.get("status") == "asset_ready":
-            result["operations"] = [operation, _operation_for_model(result)]
+            result["operations"] = [*operations, _operation_for_model(result)]
         result["planner"] = dsh
         result["planner_decision"] = decision
         result["placement_changed"] = True
@@ -749,7 +878,7 @@ def _render_revision(store, revision, output_dir, instance_ids, config, extra_fr
         sys.executable,
         ROOT / "outputs/render_agent_views.py", store.scene_dir, output_dir,
         "--revision", revision, "--frames", ",".join(map(str, frames)),
-        "--instances", ",".join(instance_ids), "--isolate",
+        *(["--instances", ",".join(instance_ids), "--isolate"] if instance_ids else []),
         "--width", config.render_width, "--height", config.render_height,
         "--samples", config.render_samples, "--device", config.render_device,
     ], Path(output_dir) / "render.log", environment=_render_environment())
@@ -760,7 +889,25 @@ def _frame_entry(manifest, frame_id):
     return next((entry for entry in manifest.get("frames") or [] if entry["frame_id"] == frame_id), None)
 
 
-def _verifier_prompt(payload_path, output_path, instance_id):
+ROOM_REPAIR_REVIEW = (
+    "Judge the fallback wall and floor adjustment at the captured viewpoints. Compare the "
+    "before and after room corners, wall spans, and the object's placement relative to the wall. "
+    "Require a reduction of the targeted room violation and visual support for the changed boundary. "
+    "An inherited object collision outside this room edit belongs to a separate review. "
+    "Cite at least one full comparison on each side."
+)
+
+
+def _verifier_prompt(payload_path, output_path, instance_id, *, room_repair=False):
+    if room_repair:
+        return f"""You are an independent verifier for a room boundary repair requested by {instance_id}.
+Read {payload_path} and its full captured-camera comparisons. {ROOM_REPAIR_REVIEW}
+Use deterministic_validation to check the result. Set placement_improved for the room edit
+and structure_ok for preserved room and structural geometry. Accept only an overall improvement.
+Write {output_path}:
+{{"instance_id":"{instance_id}","decision":"accept|reject","overall":"better|worse|unchanged","shape_improved":false,"material_improved":false,"placement_improved":false,"structure_ok":false,"observation":"specific comparison","remaining_issues":[],"evidence":["absolute image paths actually inspected"]}}
+Re-read the JSON before finishing. Do not modify assets.
+"""
     return f"""You are an independent visual/physical verifier. You did not propose this edit.
 Read {payload_path} and judge only {instance_id}. Compare real evidence, before/after
 captured-camera images and asset previews, using isolated comparisons when available.
@@ -771,9 +918,11 @@ not only the SAM-optimal view. Furniture structure_ok requires coherent assembly
 preserved support surfaces.
 
 Read deterministic_validation including physics_before/physics_after. Never override a
-hard deterministic error. For transform, size or room repair, placement_improved is true
-only when the reported penetration/out-of-room problem actually decreased without a new
-important physical problem, while the object remains visually supported by the real views.
+hard deterministic error. {PHYSICS_REVIEW}
+For transform, size or room repair, placement_improved is true
+only when the reported physical problem decreased or, for a visual-only pose issue, the
+new position or yaw clearly fits the real views better. Reject new important physical
+problems or a placement that conflicts with the real views.
 A wall expansion is not automatically the right repair. For appearance-only edits,
 placement_improved may be false. A bbox pass alone is not improvement.
 
@@ -787,21 +936,29 @@ Cite only paths from the payload. Re-read the JSON before finishing. Do not modi
 """
 
 
-def _direct_verifier_fallback(payload):
+def _direct_verifier_fallback(payload, job_dir, config):
     instance_id = payload["instance_id"]
+    room_repair = payload.get("room_repair")
     paths = []
     def add(path):
         if path and Path(path).is_file() and path not in paths:
             paths.append(path)
-    add((payload.get("multiview_evidence") or {}).get("contact_sheet"))
-    for side in ("before", "after"):
-        for view in (payload.get(side) or {}).get("candidate_views") or []:
-            add(view.get("isolated_comparison") or view.get("comparison"))
-    for side in ("before", "after"):
-        add((payload.get(side) or {}).get("isolated_comparison") or (payload.get(side) or {}).get("captured_comparison"))
-        if payload.get("kind") != "structure":
-            for path in (payload.get(side) or {}).get("asset_views") or []:
-                add(path)
+    if room_repair:
+        for before, after in zip(payload["before"]["candidate_views"], payload["after"]["candidate_views"]):
+            add(before["comparison"])
+            add(after["comparison"])
+    else:
+        for path in (payload.get("floor_support_change") or {}).get("evidence") or []:
+            add(path)
+        add((payload.get("multiview_evidence") or {}).get("contact_sheet"))
+        for side in ("before", "after"):
+            for view in (payload.get(side) or {}).get("candidate_views") or []:
+                add(view.get("isolated_comparison") or view.get("comparison"))
+        for side in ("before", "after"):
+            add((payload.get(side) or {}).get("isolated_comparison") or (payload.get(side) or {}).get("captured_comparison"))
+            if payload.get("kind") != "structure":
+                for path in (payload.get(side) or {}).get("asset_views") or []:
+                    add(path)
     paths = paths[:12]
     if not paths:
         raise ValueError("No readable before/after evidence for direct verifier")
@@ -816,26 +973,32 @@ def _direct_verifier_fallback(payload):
         "corrected_depth": payload.get("corrected_depth"),
         "corrected_dimensions": payload.get("corrected_dimensions"),
         "planner_decision": payload.get("planner_decision"),
+        "room_repair": room_repair,
+        "floor_support_change": payload.get("floor_support_change"),
         "opening_correction": (payload.get("structure") or {}).get("opening_correction"),
         "deterministic_validation": payload.get("deterministic_validation"),
         "reference_texture_applied": bool(payload.get("reference_texture")),
         "image_order": paths,
     }
     system = "You are an independent visual/physical QA verifier for ordinary indoor reconstruction. Return only evidence-based JSON."
-    user = f"""Compare the attached real evidence and BEFORE/AFTER reconstruction images for {instance_id}.
-{json.dumps(context, ensure_ascii=False)}
-The first image may be a real multiview contact sheet. Subsequent pairs follow image_order.
+    review_rules = ROOM_REPAIR_REVIEW if room_repair else """The first image may be a real multiview contact sheet. Subsequent images follow image_order.
 Require overall improvement without important regression. Check shape, materials, construction,
 support, and the supplied before/after physics. Set placement_improved only when a transform,
-size or room edit reduces the physical issue while remaining supported by real views. Windows
+size or room edit reduces the physical issue, or when a visual-only pose repair fits the
+real views better. Require visual support and no important new physical issue. Windows
 need transparent glass and plausible depth. A bbox pass is insufficient; incomplete masks are
 not automatic proof for either side. Reject insufficient evidence or merely different output.
+"""
+    user = f"""Compare the attached real evidence and BEFORE/AFTER reconstruction images for {instance_id}.
+{json.dumps(context, ensure_ascii=False)}
+{review_rules}
+{PHYSICS_REVIEW if not room_repair else ""}
 Return JSON with decision (accept|reject), overall (better|worse|unchanged), shape_improved,
 material_improved, placement_improved, structure_ok (booleans), observation, remaining_issues.
 """
-    verdict = DeepSeekClient(timeout=300, max_retries=2).complete_json(
-        system, user, images=images, max_tokens=2000,
-    )
+    client = make_json_client(config.agent_backend, job_dir / "direct_calls",
+                              codex_bin=config.codex_bin, timeout=300, max_retries=2)
+    verdict = client.complete_json(system, user, images=images, max_tokens=2000, task="verifier")
     verdict["instance_id"] = instance_id
     verdict["evidence"] = paths
     return verdict
@@ -844,6 +1007,9 @@ material_improved, placement_improved, structure_ok (booleans), observation, rem
 def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
                   candidate_manifest, model_result, validation, job_dir, config):
     job_dir.mkdir(parents=True, exist_ok=True)
+    room_repair = model_result.get("room_repair")
+    floor_repair = next((operation for operation in model_result.get("operations") or []
+                         if operation.get("op") == "set_floor_support"), None)
     brief = _object_brief(scene_dir, state, instance_id, candidate_manifest)
     added_object = instance_id not in (parent_state.get("objects") or {})
     previous = (
@@ -854,7 +1020,8 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
     before_frame = _frame_entry(parent_manifest, frame_id)
     after_frame = _frame_entry(candidate_manifest, frame_id)
     relevant_errors = [
-        item for item in validation.get("errors") or [] if item.get("instance_id") == instance_id
+        item for item in (validation.get("new_errors") or []) + (validation.get("changed_instance_errors") or [])
+        if item.get("instance_id") == instance_id
     ]
     relevant_warnings = [
         item for item in validation.get("warnings") or [] if item.get("instance_id") == instance_id
@@ -867,6 +1034,9 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
             issue for issue in (report.get("physics") or {}).get("issues") or []
             if instance_id in {issue.get("instance_id"), issue.get("other_instance_id")}
         ]
+    def relates_to_object(change):
+        issue = change["after"] or change["before"]
+        return instance_id in {issue.get("instance_id"), issue.get("other_instance_id")}
     payload = {
         **brief,
         "added_object": added_object,
@@ -888,11 +1058,14 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
         "corrected_depth": model_result.get("corrected_depth"),
         "corrected_dimensions": model_result.get("corrected_dimensions"),
         "planner_decision": model_result.get("planner_decision"),
+        "secondary_contacts_before": (previous.get("scene_structure") or {}).get("secondary_contacts"),
         "deterministic_validation": {
             "errors": relevant_errors,
             "warnings": relevant_warnings,
             "physics_before": physics_issues(parent_validation),
             "physics_after": physics_issues(validation),
+            "physics_comparisons": [change for change in validation.get("physics_comparisons") or []
+                                    if relates_to_object(change)],
             "mask_iou_review_required": [
                 item for item in validation.get("mask_iou_review_required") or []
                 if item.get("instance_id") == instance_id
@@ -900,10 +1073,30 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
         },
         "modeler_self_report_not_evidence": (model_result.get("dsh") or {}).get("final_text"),
     }
+    if floor_repair:
+        raw_views = [path for path in floor_repair["evidence"]
+                     if Path(path).parent.name == "color" and Path(path).stem.isdecimal()]
+        payload["floor_support_change"] = {
+            "before": previous.get("support"), "after": state["objects"][instance_id]["support"],
+            "evidence": raw_views,
+        }
+        frame_ids = sorted({int(Path(path).stem) for path in raw_views})
+        for side, manifest in (("before", parent_manifest), ("after", candidate_manifest)):
+            payload[side]["candidate_views"] = [
+                entry for frame in frame_ids if (entry := _frame_entry(manifest, frame)) and entry.get("comparison")
+            ]
+    if room_repair:
+        payload["room_repair"] = room_repair
+        before_views = {entry["frame_id"]: entry["comparison"] for entry in parent_manifest["frames"] if entry.get("comparison")}
+        after_views = {entry["frame_id"]: entry["comparison"] for entry in candidate_manifest["frames"] if entry.get("comparison")}
+        shared = before_views.keys() & after_views.keys()
+        frames = sorted(shared, key=lambda frame: (frame not in room_repair["evidence_frame_ids"], frame))
+        for side, views in (("before", before_views), ("after", after_views)):
+            payload[side]["candidate_views"] = [{"frame_id": frame, "comparison": views[frame]} for frame in frames]
     payload_path = job_dir / "verifier_input.json"
     output_path = job_dir / "verdict.json"
     write_json_atomic(payload_path, payload)
-    prompt = _verifier_prompt(payload_path, output_path, instance_id)
+    prompt = _verifier_prompt(payload_path, output_path, instance_id, room_repair=bool(room_repair))
     if added_object:
         prompt += (
             "\nThis is an add_object revision: the before scene intentionally lacks this object. "
@@ -922,7 +1115,7 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
         and verdict.get("observation")
     ):
         try:
-            verdict = _direct_verifier_fallback(payload)
+            verdict = _direct_verifier_fallback(payload, job_dir, config)
             direct_used = True
             write_json_atomic(job_dir / "direct_verdict.json", verdict)
         except Exception as error:
@@ -946,6 +1139,14 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
         isinstance(path, str) and str(Path(path).resolve()) in allowed_evidence
         for path in cited_evidence
     )
+    if room_repair and evidence_ok:
+        cited = {str(Path(path).resolve()) for path in cited_evidence}
+        evidence_ok = all(cited & evidence_paths(payload[side]["candidate_views"]) for side in ("before", "after"))
+    if floor_repair and evidence_ok:
+        cited = {str(Path(path).resolve()) for path in cited_evidence}
+        evidence_ok = bool(cited & evidence_paths(raw_views)) and all(
+            cited & evidence_paths(payload[side]["candidate_views"]) for side in ("before", "after")
+        )
     valid = (
         verdict.get("instance_id") == instance_id
         and verdict.get("decision") in {"accept", "reject"}
@@ -957,15 +1158,14 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
         model_result.get("placement_changed") or model_result.get("corrected_dimensions")
         or model_result.get("corrected_depth") is not None
     )
+    improvement = verdict.get("placement_improved") is True if room_repair or floor_repair else (
+        verdict.get("shape_improved") is True or verdict.get("material_improved") is True
+        or (placement_edit and verdict.get("placement_improved") is True)
+        or model_result.get("corrected_depth") is not None
+    )
     accepted = bool(
         valid and verdict["decision"] == "accept" and verdict["overall"] == "better"
-        and verdict.get("structure_ok") is True
-        and (
-            verdict.get("shape_improved") is True
-            or verdict.get("material_improved") is True
-            or (placement_edit and verdict.get("placement_improved") is True)
-            or model_result.get("corrected_depth") is not None
-        )
+        and verdict.get("structure_ok") is True and improvement
     )
     return {"instance_id": instance_id, "accepted": accepted, "valid": valid, "verdict": verdict, "dsh": result, "direct_fallback_used": direct_used}
 
@@ -973,6 +1173,15 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
 def _execute_assessment(scene_dir, state, assessment, run_workspace, render_manifest, config):
     action = assessment.get("recommended_action")
     record = state["objects"][assessment["instance_id"]]
+    if action == "segmentation_review":
+        return {
+            "instance_id": assessment["instance_id"], "status": "operation_ready",
+            "operations": [{
+                "op": "remove_object", "instance_id": assessment["instance_id"],
+                "reason": " ".join(issue["description"] for issue in assessment["issues"]),
+                "evidence": assessment["evidence"],
+            }],
+        }
     if action in {"transform_review", "resize_review", "room_review", "structure_review"} or (
         record.get("kind") == "structure" and action == "rebuild_asset_with_depth"
     ):
@@ -1035,7 +1244,7 @@ class SceneAgentCoordinator:
                 jobs.append(future.result())
         validation_path = self.store.revision_path(state["revision"]) / "validation.json"
         validation = read_json(validation_path)
-        if not validation or "physics" not in validation:
+        if not has_current_physics(validation):
             validation = validate_revision(self.scene_dir, state["revision"], mask_iou=False)
         assessments = _geometry_assessments(self.scene_dir, state, validation)
         for job in jobs:
@@ -1045,6 +1254,7 @@ class SceneAgentCoordinator:
                     continue
                 assessments[instance_id] = _merge_assessment(
                     assessments[instance_id], assessment,
+                    allow_removal=state["objects"][instance_id]["kind"] == "furniture",
                 )
         assessments = {
             instance_id: assessment for instance_id, assessment in assessments.items()
@@ -1059,7 +1269,11 @@ class SceneAgentCoordinator:
             state = self.store.current()
             instance_ids = [
                 instance_id for instance_id, record in state["objects"].items()
-                if record.get("asset") and (not selected_filter or instance_id in selected_filter)
+                if (not selected_filter or instance_id in selected_filter) and (
+                    record.get("asset") or (
+                        record.get("kind") == "furniture" and _frame_for_object(self.scene_dir, record) is not None
+                    )
+                )
             ]
             if not instance_ids:
                 break
@@ -1080,7 +1294,7 @@ class SceneAgentCoordinator:
                 round_report["reused_assessments"] = str(Path(self.config.reuse_assessments).resolve())
                 validation_path = self.store.revision_path(state["revision"]) / "validation.json"
                 validation = read_json(validation_path)
-                if not validation or "physics" not in validation:
+                if not has_current_physics(validation):
                     validation = validate_revision(self.scene_dir, state["revision"], mask_iou=False)
                 geometric_assessments = _geometry_assessments(self.scene_dir, state, validation)
                 for instance_id, geometric in geometric_assessments.items():
@@ -1090,7 +1304,9 @@ class SceneAgentCoordinator:
                         "instance_id": instance_id, "severity": 0,
                         "recommended_action": "none", "issues": [], "evidence": [],
                     }
-                    assessments[instance_id] = _merge_assessment(geometric, visual)
+                    assessments[instance_id] = _merge_assessment(
+                        geometric, visual, allow_removal=state["objects"][instance_id]["kind"] == "furniture",
+                    )
             else:
                 assessments, critic_jobs, parent_manifest = self.criticize(state, instance_ids, round_dir)
             structure_graph = state.get("scene_structure_graph") or build_scene_structure_graph(state)
@@ -1104,16 +1320,23 @@ class SceneAgentCoordinator:
                 self.report["status"] = "critic_failed"
                 self.save()
                 return self.report
-            actionable = {"rebuild_asset", "rebuild_asset_with_depth", "transform_review", "resize_review", "room_review", "structure_review"}
-            deferred = sorted(
+            actionable = {
                 instance_id for instance_id, value in assessments.items()
-                if value.get("severity", 0) >= 2 and value.get("recommended_action") in actionable
-                and int(cooldown.get(instance_id, -1)) >= round_index
+                if value.get("severity", 0) >= 2 and (
+                    (value.get("recommended_action") == "segmentation_review"
+                     and state["objects"][instance_id]["kind"] == "furniture")
+                    or value.get("recommended_action") == "transform_review"
+                    or (state["objects"][instance_id].get("asset") and value.get("recommended_action") in {
+                        "rebuild_asset", "rebuild_asset_with_depth", "resize_review", "room_review", "structure_review",
+                    })
+                )
+            }
+            deferred = sorted(
+                instance_id for instance_id in actionable if int(cooldown.get(instance_id, -1)) >= round_index
             )
             candidates = [
-                value for value in assessments.values()
-                if value["severity"] >= 2 and value["recommended_action"] in actionable
-                and int(cooldown.get(value["instance_id"], -1)) < round_index
+                assessments[instance_id] for instance_id in actionable
+                if int(cooldown.get(instance_id, -1)) < round_index
             ]
             prioritized = sorted(candidates, key=_assessment_priority)
             candidates = prioritized[:self.config.max_assets_per_round]
@@ -1125,7 +1348,7 @@ class SceneAgentCoordinator:
             round_report["cooldown_deferred"] = deferred
             self.save()
             if not candidates:
-                round_report["stop"] = "No actionable asset/placement issue outside cooldown"
+                round_report["stop"] = "No actionable asset, placement or removal issue outside cooldown"
                 self.save()
                 break
             model_results = []
@@ -1144,11 +1367,11 @@ class SceneAgentCoordinator:
                         model_results.append({"instance_id": futures[future], "status": "failed", "reason": repr(exc)})
                     round_report["model_results"] = model_results
                     self.save()
-            ready = [result for result in model_results if result.get("status") == "asset_ready"]
+            ready = [result for result in model_results if result.get("status") in {"asset_ready", "operation_ready"}]
             if not ready:
                 for assessment in candidates:
                     cooldown[assessment["instance_id"]] = round_index + 1
-                round_report["stop"] = "No Modeler/Planner produced a valid bounded candidate"
+                round_report["stop"] = "No candidate operation was produced"
                 self.save()
                 continue
             operations = []
@@ -1175,14 +1398,20 @@ class SceneAgentCoordinator:
                 for assessment in candidates:
                     cooldown[assessment["instance_id"]] = round_index + 1
             else:
-                accepted_patch = read_json(
-                    self.store.revision_path(accepted_revision) / "patch.json", {},
-                ) or {}
-                accepted_ids = set(accepted_patch.get("changed_instances") or [])
-                accepted_ids.update(
-                    operation["instance_id"] for operation in accepted_patch.get("operations") or []
-                    if operation.get("instance_id")
-                )
+                accepted_ids = set()
+                accepted_revisions = {accepted_revision} | {
+                    result["accepted_revision"]
+                    for key in ("room_repairs", "object_removals")
+                    for result in round_report.get(key, [])
+                    if result["accepted_revision"]
+                }
+                for revision in sorted(accepted_revisions):
+                    accepted_patch = read_json(self.store.revision_path(revision) / "patch.json", {}) or {}
+                    accepted_ids.update(accepted_patch.get("changed_instances") or [])
+                    accepted_ids.update(
+                        operation["instance_id"] for operation in accepted_patch.get("operations") or []
+                        if operation.get("instance_id")
+                    )
                 for assessment in candidates:
                     instance_id = assessment["instance_id"]
                     if instance_id in accepted_ids:
@@ -1200,42 +1429,133 @@ class SceneAgentCoordinator:
         return self.report
 
     def _build_verify_accept(self, state, operations, model_results, parent_manifest, round_dir, round_report):
+        # A wall repair changes the room, even when its requesting asset and
+        # every attached structure keep their transforms. Give it a separate
+        # transaction so that a failed asset review cannot roll it back.
+        room_operations = [op for op in operations if op["op"] == "repair_fallback_room_bounds"]
+        removals = sorted(
+            (op for op in operations if op["op"] == "remove_object"), key=lambda op: op["instance_id"],
+        )
+        object_operations = [
+            op for op in operations if op["op"] not in {"repair_fallback_room_bounds", "remove_object"}
+        ]
+        accepted_revision = None
+        for operation in room_operations:
+            revision = self._verify_operations(
+                state, [operation], model_results, parent_manifest, round_dir, round_report,
+                room_operation=operation,
+            )
+            round_report.setdefault("room_repairs", []).append({
+                "instance_id": operation["instance_id"], "accepted_revision": revision,
+            })
+            if revision:
+                accepted_revision = revision
+                state = self.store.current()
+            self.save()
+        # Verify removals individually against the latest scene so a retained
+        # duplicate can be checked in the actual candidate render.
+        for operation in removals:
+            revision = self._verify_operations(
+                state, [operation], model_results, None if accepted_revision else parent_manifest,
+                round_dir, round_report, removal_operation=operation,
+            )
+            round_report.setdefault("object_removals", []).append({
+                "instance_id": operation["instance_id"], "accepted_revision": revision,
+            })
+            if revision:
+                accepted_revision = revision
+                state = self.store.current()
+            self.save()
+        if not object_operations:
+            return accepted_revision
+        if accepted_revision:
+            parent_manifest = self._ensure_baseline_render(state, list(state["objects"]))
+        accepted_objects = self._verify_operations(
+            state, object_operations, model_results, parent_manifest, round_dir, round_report,
+        )
+        return accepted_objects or accepted_revision
+
+    def _review_removal(self, parent, candidate, operation, parent_manifest, attempt_dir):
+        instance_id = operation["instance_id"]
+        review = read_json(self.scene_dir / "instance_review" / "review_report.json", {}) or {}
+        removed = parent["objects"][instance_id]
+        evidence = removal_evidence(self.scene_dir, removed, review)
+        if not evidence["frames"] or not evidence["images"]:
+            raise ValueError(f"{instance_id}: no real frames and original mask evidence for removal")
+        retained, peer_frames = removal_retained_evidence(self.scene_dir, removed, candidate["objects"], review)
+        frames = sorted(set(evidence["frames"]) | peer_frames)
+        base = parent_manifest or {}
+        if any(_frame_entry(base, frame) is None for frame in frames):
+            base = self._render_state(parent["revision"], attempt_dir / "before_render", [], frames)
+        after = self._render_state(candidate["revision"], attempt_dir / "after_render", [], frames)
+        return run_removal_verifier(
+            instance_id, evidence, retained, base, after,
+            attempt_dir / "removal_verifier", _runner(self.config, self.config.verifier_effort),
+        )
+
+    def _verify_operations(self, state, operations, model_results, parent_manifest, round_dir, round_report,
+                           *, room_operation=None, removal_operation=None):
         by_id = {result["instance_id"]: result for result in model_results}
         support_of = (state.get("support_graph") or {}).get("effective_support_of") or {}
+        linked = list(support_of.items())
+        for edge in state.get("secondary_contacts") or []:
+            if edge.get("enforcement") == "required":
+                source, target = (edge[field].split("/", 1)[0] for field in ("source", "target"))
+                if source in state["objects"] and target in state["objects"]:
+                    linked.append((source, target))
+
         def support_closure(instance_ids):
             closure = set(instance_ids)
             changed_group = True
             while changed_group:
                 changed_group = False
-                for target, support in support_of.items():
+                for target, support in linked:
                     if (target in closure or support in closure) and not {target, support}.issubset(closure):
                         closure.update({target, support})
                         changed_group = True
             return closure
         active_operations = list(operations)
-        for attempt in range(2):
-            if not active_operations:
-                return None
+        while active_operations:
             try:
                 candidate = self.store.create({
                     "base_revision": state["revision"], "operations": active_operations,
                     "author": "scene_agent_coordinator", "run_id": self.run_id,
                 })
             except Exception as error:
-                round_report.setdefault("candidate_attempts", []).append({
+                attempt = {
                     "operations": active_operations, "validation_ok": False,
                     "build_error": repr(error),
-                })
+                }
+                remaining = active_operations
+                if isinstance(error, RevisionOperationError) and error.instance_id and not (room_operation or removal_operation):
+                    rejected = support_closure({error.instance_id})
+                    remaining = [op for op in active_operations if op["instance_id"] not in rejected]
+                    attempt["rejected"] = sorted(rejected)
+                round_report.setdefault("candidate_attempts", []).append(attempt)
                 self.save()
-                return None
+                if len(remaining) == len(active_operations):
+                    return None
+                active_operations = remaining
+                continue
             revision = candidate["revision"]
             validation = validate_revision(self.scene_dir, revision, mask_iou=True)
             attempt_dir = round_dir / revision
             changed = sorted(validation.get("changed_instances") or {operation["instance_id"] for operation in active_operations})
             if not validation["ok"]:
+                if room_operation or removal_operation:
+                    round_report.setdefault("candidate_attempts", []).append({
+                        "revision": revision, "validation_ok": False, "room_repair": bool(room_operation),
+                        "removal": (removal_operation or {}).get("instance_id"),
+                    })
+                    self.save()
+                    return None
                 rejected = {
-                    item["instance_id"] for item in validation.get("new_errors") + validation.get("changed_instance_errors") + validation.get("mask_iou_regressions") + validation.get("physics_blocking_regressions", [])
-                    if item.get("instance_id")
+                    instance_id
+                    for key in ("new_errors", "changed_instance_errors", "mask_iou_blocking_regressions",
+                                "physics_blocking_regressions")
+                    for item in validation.get(key) or []
+                    for instance_id in (item.get("instance_id"), item.get("other_instance_id"))
+                    if instance_id
                 }
                 rejected = support_closure(rejected)
                 previous_count = len(active_operations)
@@ -1247,7 +1567,43 @@ class SceneAgentCoordinator:
                 if not rejected or len(active_operations) == previous_count:
                     return None
                 continue
-            candidate_manifest = self._render_state(revision, attempt_dir / "after_render", changed)
+            if removal_operation:
+                try:
+                    verdict = self._review_removal(state, candidate, removal_operation, parent_manifest, attempt_dir)
+                except Exception as error:
+                    verdict = {"instance_id": removal_operation["instance_id"], "accepted": False, "error": repr(error)}
+                round_report.setdefault("candidate_attempts", []).append({
+                    "revision": revision, "validation_ok": True, "changed": changed, "verdicts": [verdict],
+                })
+                self.save()
+                if verdict["accepted"]:
+                    self.store.accept(revision, validation)
+                    return revision
+                return None
+            room_repair = None
+            room_frames = set()
+            if room_operation:
+                changed = sorted(set(changed) | {room_operation["instance_id"]})
+                for evidence in room_operation.get("evidence") or []:
+                    match = re.match(r"(?:frame_)?([0-9]+)(?:_|$)", Path(evidence).stem)
+                    if match and (self.scene_dir / "extrinsics" / f"{int(match[1])}.txt").is_file():
+                        room_frames.add(int(match[1]))
+                room_repair = {
+                    "requested_by": room_operation["instance_id"],
+                    "reason": room_operation.get("reason"),
+                    "before_xy_bounds": state["room"]["floor_xy_bounds"],
+                    "after_xy_bounds": candidate["room"]["floor_xy_bounds"],
+                    "fallback_sides": room_operation.get("fallback_sides"),
+                    "camera_containment": validation.get("room_camera_containment"),
+                    "evidence_frame_ids": sorted(room_frames),
+                }
+            floor_frames = {
+                int(Path(path).stem)
+                for operation in active_operations if operation.get("op") == "set_floor_support"
+                for path in operation["evidence"] if Path(path).parent.name == "color" and Path(path).stem.isdecimal()
+                and (self.scene_dir / "extrinsics" / f"{int(Path(path).stem)}.txt").is_file()
+            }
+            candidate_manifest = self._render_state(revision, attempt_dir / "after_render", changed, room_frames | floor_frames)
             base_manifest = parent_manifest
             added_ids = set(changed) - set(state["objects"])
             extra_frames = {
@@ -1255,18 +1611,18 @@ class SceneAgentCoordinator:
                 for instance_id in added_ids
             }
             extra_frames.discard(None)
-            if added_ids or any(
+            if room_operation or floor_frames or added_ids or any(
                 _frame_entry(parent_manifest, _frame_for_object(self.scene_dir, state["objects"][instance_id])) is None
                 for instance_id in changed if instance_id in state["objects"]
             ):
                 base_manifest = self._render_state(
-                    state["revision"], attempt_dir / "before_render", changed, extra_frames,
+                    state["revision"], attempt_dir / "before_render", changed, extra_frames | room_frames | floor_frames,
                 )
             placement_ids = {
                 operation["instance_id"] for operation in active_operations
-                if operation.get("op") in {"add_object", "update_transform", "set_asset_dimensions", "set_asset_axis_permutation", "set_structure_geometry", "repair_fallback_room_bounds"}
+                if operation.get("op") in {"add_object", "set_floor_support", "update_transform", "set_asset_dimensions", "set_asset_axis_permutation", "set_structure_geometry", "repair_fallback_room_bounds"}
             }
-            if any(operation.get("op") == "repair_fallback_room_bounds" for operation in active_operations):
+            if room_operation:
                 placement_ids.update(changed)
             placement_ids.update(((candidate.get("history") or [{}])[-1].get("support_repairs") or {}).keys())
             verdicts = []
@@ -1275,7 +1631,7 @@ class SceneAgentCoordinator:
                     pool.submit(
                         _run_verifier, self.scene_dir, candidate, state, instance_id,
                         base_manifest, candidate_manifest,
-                        by_id.get(instance_id, {
+                        {"room_repair": room_repair} if room_operation else by_id.get(instance_id, {
                             "instance_id": instance_id, "artifacts": {}, "dsh": {},
                             "placement_changed": instance_id in placement_ids,
                         }),
@@ -1293,14 +1649,20 @@ class SceneAgentCoordinator:
             round_report.setdefault("candidate_attempts", []).append({
                 "revision": revision, "validation_ok": True, "changed": changed,
                 "verdicts": verdicts, "visually_accepted": sorted(accepted_ids),
+                "room_repair": bool(room_operation),
             })
             self.save()
             if accepted_ids == set(changed):
                 self.store.accept(revision, validation)
                 return revision
+            if room_operation:
+                return None
             blocked = support_closure(set(changed) - accepted_ids)
-            active_operations = [
+            remaining = [
                 operation for operation in active_operations
                 if operation["instance_id"] in accepted_ids and operation["instance_id"] not in blocked
             ]
+            if len(remaining) == len(active_operations):
+                return None
+            active_operations = remaining
         return None

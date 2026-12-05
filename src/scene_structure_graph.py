@@ -1,22 +1,20 @@
-"""Component-level scene graph with one primary support/attachment per object.
+"""Component-level primary relations and independent physical contacts."""
 
-The graph uses only ``supported_by`` and ``attached_to`` edges. Sand3d parts
-are attached to their owning assembly; objects rest on the floor or a named
-support component, or attach to a wall/ceiling/component. Unknown relations
-remain unresolved instead of becoming invented floor/support contacts.
-"""
-
+import json
 from collections import Counter
 from pathlib import Path
 
+from src.room_wall_segments import bind_wall_segment, wall_node_id, wall_segments
 
-SCENE_STRUCTURE_SCHEMA = 1
+
+SCENE_STRUCTURE_SCHEMA = 2
 SUPPORTED_BY = "supported_by"
 ATTACHED_TO = "attached_to"
-EDGE_TYPES = (SUPPORTED_BY, ATTACHED_TO)
+PRIMARY_TYPES = (SUPPORTED_BY, ATTACHED_TO)
+SECONDARY_TYPES = ("touching", "leans_against")
+EDGE_TYPES = PRIMARY_TYPES + SECONDARY_TYPES
 ROOT_ID = "floor"
 ROOM_CEILING_ID = "room/ceiling"
-WALL_SIDES = ("x_min", "x_max", "y_min", "y_max")
 
 
 def component_id(instance_id, part_name):
@@ -24,12 +22,6 @@ def component_id(instance_id, part_name):
     if not str(instance_id).strip() or not str(part_name).strip():
         raise ValueError("A component needs an owning instance and a part name")
     return f"{instance_id}/{part_name}"
-
-
-def room_wall_id(wall_id):
-    if wall_id not in WALL_SIDES:
-        raise ValueError(f"Unknown AABB wall side: {wall_id}")
-    return f"room/wall_{wall_id}"
 
 
 def surface_part(surface_id):
@@ -44,49 +36,41 @@ def _room_node(node_id, part_name):
     return {"id": node_id, "kind": "room_component", "part_name": part_name}
 
 
-def _nearest_wall(record, room):
-    bounds = record.get("world_bounds")
-    floor_bounds = (room or {}).get("floor_xy_bounds")
-    if not bounds or not floor_bounds:
-        return None
-    center = [(float(bounds[0][axis]) + float(bounds[1][axis])) * 0.5 for axis in range(2)]
-    candidates = []
-    for side in WALL_SIDES:
-        axis = 0 if side.startswith("x_") else 1
-        boundary = float(floor_bounds[0 if side.endswith("min") else 1][axis])
-        candidates.append((abs(center[axis] - boundary), side))
-    return min(candidates)[1] if candidates else None
-
-
-def _support_target(state, instance_id, record, nodes, warnings):
+def _support_target(state, instance_id, record, nodes, warnings, legacy):
     """Resolve one object's primary relation, or return an unresolved record."""
     support = record.get("support") or {}
     relationship = support.get("relationship")
     category = str(record.get("category") or "").lower()
-    if record.get("kind") == "structure":
-        wall_id = (record.get("structure") or {}).get("wall_id")
-        if category == "door":
+    if record.get("kind") == "structure" and category in {"door", "window"}:
+        if legacy and category == "door":
             return {
                 "target": ROOT_ID, "type": SUPPORTED_BY, "surface_id": "floor/top#0",
                 "resolution": "resolved", "placement_method": "structure_wall_constraint",
             }
-        if category == "window" and wall_id in WALL_SIDES:
+        if legacy:
+            declared = (record.get("structure") or {}).get("wall_id")
+            wall_id = declared if declared in wall_segments({}) else None
+        else:
+            wall_id = bind_wall_segment({**record, "instance_id": instance_id}, state.get("room"))
+        if wall_id is not None:
             return {
-                "target": room_wall_id(wall_id), "type": ATTACHED_TO,
+                "target": wall_node_id(wall_id), "type": ATTACHED_TO,
                 "attachment_kind": "embedded_structure", "resolution": "resolved",
                 "placement_method": "structure_wall_constraint",
             }
+        if not legacy:
+            return {"resolution": "unresolved", "reason": "wall_assignment_missing"}
     if relationship in {"supported_by_floor", "on_floor"}:
         return {
             "target": ROOT_ID, "type": SUPPORTED_BY, "surface_id": "floor/top#0",
             "resolution": "resolved", "placement_method": "floor",
         }
     if relationship in {"attached_to_wall", "embedded_in_wall"}:
-        wall_id = support.get("wall_id") or _nearest_wall(record, state.get("room"))
-        if wall_id not in WALL_SIDES:
+        wall_id = bind_wall_segment(record, state.get("room"), legacy=legacy)
+        if wall_id is None:
             return {"resolution": "unresolved", "reason": "wall_assignment_missing"}
         return {
-            "target": room_wall_id(wall_id), "type": ATTACHED_TO,
+            "target": wall_node_id(wall_id), "type": ATTACHED_TO,
             "attachment_kind": "wall_mounted" if relationship == "attached_to_wall" else "wall_embedded",
             "surface_id": f"room/wall_{wall_id}/inner#0", "resolution": "resolved",
             "placement_method": "wall_constraint",
@@ -110,7 +94,8 @@ def _support_target(state, instance_id, record, nodes, warnings):
                 f"{instance_id}: attachment is retained at object level because no resolved component is available"
             )
         return {
-            "target": target, "type": ATTACHED_TO, "attachment_kind": "hanging",
+            "target": target if legacy or target in nodes else support_id,
+            "type": ATTACHED_TO, "attachment_kind": "hanging",
             "support_instance_id": support_id, "resolution": resolution,
             "support_component_id": target if target != support_id else None,
             "placement_method": "attachment_inference",
@@ -145,12 +130,15 @@ def _support_target(state, instance_id, record, nodes, warnings):
     }
 
 
-def build_scene_structure_graph(state):
+def build_scene_structure_graph(state, *, legacy=False):
     """Build the component graph from current object/support revision state."""
     nodes = [_room_node(ROOT_ID, "floor")]
     edges = []
-    for side in WALL_SIDES:
-        wall = room_wall_id(side)
+    room = state.get("room") or {}
+    if legacy:
+        room = {"floor_xy_bounds": room.get("floor_xy_bounds")}
+    for side in wall_segments(room):
+        wall = wall_node_id(side)
         nodes.append(_room_node(wall, f"wall_{side}"))
         edges.append({
             "source": wall, "target": ROOT_ID, "type": ATTACHED_TO,
@@ -184,7 +172,7 @@ def build_scene_structure_graph(state):
             })
     node_ids = {node["id"] for node in nodes}
     for instance_id, record in (state.get("objects") or {}).items():
-        relation = _support_target(state, instance_id, record, node_ids, warnings)
+        relation = _support_target(state, instance_id, record, node_ids, warnings, legacy)
         if relation.get("resolution") == "unresolved":
             unresolved.append(instance_id)
             for node in nodes:
@@ -206,18 +194,21 @@ def build_scene_structure_graph(state):
         for node in nodes:
             if node["id"] == instance_id:
                 node["resolution"] = relation.get("resolution", "resolved")
+    if not legacy:
+        edges.extend({key: value for key, value in edge.items() if key != "geometry"}
+                     for edge in state.get("secondary_contacts") or [])
     fallback = [
         edge["source"] for edge in edges
         if edge["type"] == SUPPORTED_BY and edge.get("resolution") == "object_fallback"
     ]
     type_counts = Counter(edge["type"] for edge in edges)
     graph = {
-        "schema_version": SCENE_STRUCTURE_SCHEMA,
+        "schema_version": 1 if legacy else SCENE_STRUCTURE_SCHEMA,
         "scene_id": state.get("scene_id"),
         "revision": state.get("revision"),
         "root_id": ROOT_ID,
         "direction": "child_to_primary_support_or_attachment",
-        "edge_types": list(EDGE_TYPES),
+        "edge_types": list(PRIMARY_TYPES if legacy else EDGE_TYPES),
         "nodes": nodes,
         "edges": edges,
         "summary": {
@@ -237,6 +228,8 @@ def build_scene_structure_graph(state):
             "warnings": warnings,
         },
     }
+    if not legacy:
+        graph["summary"].update({f"{kind}_count": type_counts[kind] for kind in SECONDARY_TYPES})
     report = validate_scene_structure_graph(graph)
     if not report["ok"]:
         raise ValueError(f"Constructed invalid scene structure graph: {report['errors']}")
@@ -247,7 +240,8 @@ def graph_edge_signature(graph):
     return sorted(
         (
             edge.get("source"), edge.get("target"), edge.get("type"),
-            edge.get("surface_id"), edge.get("attachment_kind"),
+            edge.get("surface_id"), edge.get("attachment_kind"), edge.get("enforcement"),
+            json.dumps(edge.get("evidence"), sort_keys=True),
         )
         for edge in graph.get("edges") or []
     )
@@ -267,6 +261,11 @@ def validate_scene_structure_graph(graph, state=None):
         errors.append("floor_root_missing")
     by_id = {node.get("id"): node for node in nodes}
     outgoing = {}
+    contact_pairs = set()
+    schema = graph.get("schema_version")
+    if schema not in (1, SCENE_STRUCTURE_SCHEMA):
+        errors.append(f"unsupported_graph_schema:{schema}")
+    allowed_types = PRIMARY_TYPES if schema == 1 else EDGE_TYPES
     for edge in edges:
         source = edge.get("source")
         target = edge.get("target")
@@ -275,8 +274,20 @@ def validate_scene_structure_graph(graph, state=None):
             errors.append(f"unknown_edge_endpoint:{source}->{target}")
         if source == target:
             errors.append(f"self_edge:{source}")
-        if kind not in EDGE_TYPES:
+        if kind not in allowed_types:
             errors.append(f"unsupported_edge_type:{kind}")
+        if kind in SECONDARY_TYPES:
+            pair = frozenset((source, target))
+            if pair in contact_pairs:
+                errors.append(f"duplicate_secondary_contact:{source}->{target}")
+            contact_pairs.add(pair)
+            if edge.get("enforcement") not in {"observed", "required"}:
+                errors.append(f"invalid_contact_enforcement:{source}->{target}")
+            if edge.get("resolution") != "verified":
+                errors.append(f"unverified_contact:{source}->{target}")
+            if not isinstance(edge.get("evidence"), dict) or not edge["evidence"].get("source"):
+                errors.append(f"missing_contact_evidence:{source}->{target}")
+            continue
         outgoing.setdefault(source, []).append(edge)
         if kind == SUPPORTED_BY and by_id.get(target, {}).get("kind") in {"object", "furniture", "structure"} \
                 and edge.get("resolution") != "object_fallback":
@@ -315,7 +326,7 @@ def validate_scene_structure_graph(graph, state=None):
     if state is not None:
         if graph.get("revision") != state.get("revision"):
             errors.append("scene_graph_revision_mismatch")
-        expected = build_scene_structure_graph(state)
+        expected = build_scene_structure_graph(state, legacy=graph.get("schema_version") == 1)
         if set(node_set) != {node["id"] for node in expected["nodes"]}:
             errors.append("scene_graph_nodes_do_not_match_state")
         if graph_edge_signature(graph) != graph_edge_signature(expected):
@@ -340,7 +351,8 @@ def scene_structure_for_object(graph, instance_id):
     """Return the small relation context supplied to critics and planners."""
     edges = graph.get("edges") or []
     prefix = f"{instance_id}/"
-    outgoing = [edge for edge in edges if edge.get("source") == instance_id]
+    outgoing = [edge for edge in edges
+                if edge.get("source") == instance_id and edge.get("type") in PRIMARY_TYPES]
     children = [
         edge for edge in edges
         if edge.get("target") == instance_id or str(edge.get("target", "")).startswith(prefix)
@@ -360,13 +372,17 @@ def scene_structure_for_object(graph, instance_id):
             for edge in children
             if edge.get("type") == ATTACHED_TO and edge.get("attachment_kind") != "assembly"
         ],
+        "secondary_contacts": [
+            edge for edge in edges if edge.get("type") in SECONDARY_TYPES
+            and any(node == instance_id or str(node).startswith(prefix)
+                    for node in (edge.get("source"), edge.get("target")))
+        ],
         "unresolved": instance_id in ((graph.get("summary") or {}).get("unresolved_objects") or []),
     }
 
 
 def write_scene_structure_graph(scene_dir, graph):
     """Write the topology-only graph atomically without changing scene geometry."""
-    import json
     import os
 
     path = Path(scene_dir) / "scene_structure_graph.json"

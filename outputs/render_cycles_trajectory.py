@@ -133,6 +133,11 @@ def main():
     bounds = []
     for obj in imported_meshes:
         bounds.extend(obj.matrix_world @ Vector(corner) for corner in obj.bound_box)
+        if obj.name.split('.')[0] == 'ceiling':
+            # Keep the ceiling in the captured view while letting the exterior
+            # studio lights and environment illuminate the closed room.
+            obj.visible_shadow = False
+            obj.visible_diffuse = False
     lo = Vector(tuple(min(point[axis] for point in bounds) for axis in range(3)))
     hi = Vector(tuple(max(point[axis] for point in bounds) for axis in range(3)))
     center = (lo + hi) / 2

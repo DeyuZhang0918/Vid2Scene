@@ -81,6 +81,7 @@ def scene_agent_view(scene_dir, room_structures, structure_manifest, wall_info):
     agent_report = {
         'revision': state.get('revision'),
         'parent_revision': state.get('parent_revision'),
+        'removed_object_ids': sorted(state.get('removed_objects') or {}),
         'validation_ok': validation.get('ok'),
         'errors': validation.get('errors') or [],
         'warnings': validation.get('warnings') or [],
@@ -161,6 +162,18 @@ def validate_room_structures(room_structures, structure_manifest, wall_info, nod
     instances = room_structures.get('instances') or []
     entries = structure_manifest.get('instances') or {}
     errors = []
+    if wall_info.get('footprint_xy'):
+        footprint = np.asarray(wall_info['footprint_xy'], dtype=np.float64)
+        next_points = np.roll(footprint, -1, axis=0)
+        expected_area = abs(np.sum(footprint[:, 0] * next_points[:, 1] - footprint[:, 1] * next_points[:, 0])) / 2
+        for name, elevation in (('floor', 0.0), ('ceiling', wall_info['height_m'])):
+            if name not in nodes:
+                errors.append(f'Missing polygonal shell {name}')
+                continue
+            mesh = nodes[name][2]
+            faces = np.all(np.isclose(mesh.triangles[:, :, 2], elevation, atol=2e-4, rtol=0), axis=1)
+            if not np.isclose(mesh.area_faces[faces].sum(), expected_area, rtol=1e-5, atol=1e-5):
+                errors.append(f'Exported {name} cap area differs from the fitted footprint')
     if room_structures.get('error') or room_structures.get('asset_error'):
         errors.append(room_structures.get('error') or room_structures.get('asset_error'))
     ids = [item.get('structure_id') for item in instances]
@@ -208,14 +221,15 @@ def validate_room_structures(room_structures, structure_manifest, wall_info, nod
         axis = 0 if wall['axis'] == 'x' else 1
         other = 1 - axis
         full = np.asarray(wall['bounds'], dtype=np.float64)
-        full_area = (full[1, other] - full[0, other]) * (full[1, 2] - full[0, 2])
+        wall_span = wall.get('span', full[:, other])
+        full_area = (wall_span[1] - wall_span[0]) * (full[1, 2] - full[0, 2])
         openings = wall.get('openings') or []
         opening_count += len(openings)
         for index, opening in enumerate(openings):
             horizontal = np.asarray(opening['horizontal_bounds'], dtype=np.float64)
             vertical = np.asarray(opening['vertical_bounds'], dtype=np.float64)
             if (
-                horizontal[0] < full[0, other] - 1e-6 or horizontal[1] > full[1, other] + 1e-6
+                horizontal[0] < wall_span[0] - 1e-6 or horizontal[1] > wall_span[1] + 1e-6
                 or vertical[0] < -1e-6 or vertical[1] > full[1, 2] + 1e-6
             ):
                 errors.append(f"{opening['structure_id']}: opening exceeds {wall['wall_id']}")
@@ -257,16 +271,19 @@ def validate_room_structures(room_structures, structure_manifest, wall_info, nod
         for piece in wall.get('pieces') or []:
             wall_piece_count += 1
             piece_bounds = np.asarray(piece['bounds'], dtype=np.float64)
-            piece_area += (piece_bounds[1, other] - piece_bounds[0, other]) * (
+            piece_span = piece.get('span', piece_bounds[:, other])
+            piece_area += (piece_span[1] - piece_span[0]) * (
                 piece_bounds[1, 2] - piece_bounds[0, 2]
             )
             if piece['name'] in nodes:
                 lo, hi, _ = nodes[piece['name']]
                 if not np.allclose(np.stack([lo, hi]), piece_bounds, atol=2e-4):
                     errors.append(f"{piece['name']}: exported wall-piece bounds differ")
+            else:
+                errors.append(f"{piece['name']}: missing exported wall piece")
             for opening in openings:
-                overlap_u = max(0.0, min(piece_bounds[1, other], opening['horizontal_bounds'][1]) - max(
-                    piece_bounds[0, other], opening['horizontal_bounds'][0]
+                overlap_u = max(0.0, min(piece_span[1], opening['horizontal_bounds'][1]) - max(
+                    piece_span[0], opening['horizontal_bounds'][0]
                 ))
                 overlap_z = max(0.0, min(piece_bounds[1, 2], opening['vertical_bounds'][1]) - max(
                     piece_bounds[0, 2], opening['vertical_bounds'][0]
@@ -301,7 +318,7 @@ def validate_room_structures(room_structures, structure_manifest, wall_info, nod
     }
 
 
-def validate_instance_review(review, manifest, structure_manifest, relationships, nodes):
+def validate_instance_review(review, manifest, structure_manifest, relationships, nodes, removed_after_review=()):
     if not review:
         return {'status': 'not_recorded', 'errors': []}
     errors = []
@@ -353,16 +370,20 @@ def validate_instance_review(review, manifest, structure_manifest, relationships
         for final_id in actual_furniture:
             entry = manifest['instances'][final_id]
             prefix = f"{entry.get('category')}_{entry.get('index')}"
-            if entry.get('status') == 'replaced':
-                if not any(node.startswith(prefix + '_p') for node in nodes):
-                    errors.append(f'{final_id}: reviewed replacement has no exported parts')
-            elif prefix not in nodes:
+            has_parts = any(node.startswith(prefix + '_p') for node in nodes)
+            if final_id in removed_after_review:
+                if prefix in nodes or has_parts:
+                    errors.append(f'{final_id}: removed furniture still has exported geometry')
+            elif entry.get('status') == 'replaced' and not has_parts:
+                errors.append(f'{final_id}: reviewed replacement has no exported parts')
+            elif entry.get('status') != 'replaced' and prefix not in nodes:
                 errors.append(f'{final_id}: reviewed fallback has no exported node')
     return {
         'status': status,
         'ok': not errors,
         'summary': summary,
         'removed_instance_ids': review.get('removed_instance_ids') or [],
+        'removed_after_review': list(removed_after_review),
         'kept_id_mapping': review.get('kept_id_mapping') or {},
         'decisions': {
             key: {
@@ -617,7 +638,8 @@ def main():
         "post_instance_review_counts": structure_dedup.get("post_instance_review_counts"),
     }
     report['instance_review'] = validate_instance_review(
-        instance_review, manifest, structure_manifest, relationships, nodes
+        instance_review, manifest, structure_manifest, relationships, nodes,
+        removed_after_review=(agent_report or {}).get('removed_object_ids', ()),
     )
 
     metric_report = read_json(scene_dir / 'metric_scale' / 'metric_scale_report.json')

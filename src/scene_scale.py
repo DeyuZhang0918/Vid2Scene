@@ -72,7 +72,13 @@ def _scale_tree(value, factor, linear_keys=frozenset(), area_keys=frozenset(),
         elif key in area_keys:
             result[key] = _multiply(item, factor ** 2)
         elif key in matrix_keys and item is not None:
-            result[key] = (scale_matrix(factor) @ np.asarray(item, dtype=np.float64)).tolist()
+            matrix = np.asarray(item, dtype=np.float64)
+            if key == "transform":
+                matrix = matrix.copy()
+                matrix[:3, 3] *= factor
+            else:
+                matrix = scale_matrix(factor) @ matrix
+            result[key] = matrix.tolist()
         else:
             result[key] = _scale_tree(item, factor, linear_keys, area_keys, matrix_keys, skip_keys)
     return result
@@ -89,10 +95,15 @@ def _transform_json(relative_path, data, factor):
                 data[name] = {key: _multiply(value, factor) for key, value in data[name].items()}
     elif relative_path in {"floor_material.json", "wall_material.json"}:
         linear = common_bounds | {"top_z", "thickness_m", "tile_size_m", "height_m", "inner_plane_position", "bottom_z"}
+        linear |= {"footprint_xy", "start", "end", "rect"}
+    elif relative_path == "room_layout.json":
+        linear = {"footprint_xy", "start", "end", "height", "width", "depth", "front_position", "bounds_xy",
+                  "position", "span", "bounds_along_wall", "base_positions"}
     elif relative_path == "wall_candidates.json":
         linear = {"position", "span"}
     elif relative_path == "orientation_metrics.json":
-        linear = {"scale", "floor_offset_m", "bottom_after_m", "bottom_z_m"}
+        linear = {"scale", "floor_offset_m", "bottom_after_m", "bottom_z_m", "wall_position_m",
+                  "wall_tangent_shift_m", "wall_snap_offset_m", "center_to_wall_m", "floor_correction_m"}
         return _scale_tree(data, factor, linear, matrix_keys={"T"})
     elif relative_path == "support_placements.json":
         linear = {
@@ -103,14 +114,16 @@ def _transform_json(relative_path, data, factor):
         area = {"area", "hull_area", "overlap_area"}
         return _scale_tree(data, factor, linear, area_keys=area)
     elif relative_path == "instance_relationships.json":
-        linear = {"support_new_bottom_z"}
+        linear = {"support_new_bottom_z", "wall_position_m", "wall_tangent_shift_m", "wall_snap_offset_m",
+                  "center_to_wall_m", "floor_correction_m"}
     elif relative_path in {"room_structures.json", "structures/structure_manifest.json"}:
         linear = {
             "wall_height", "room_bounds", "rect", "full_wall_rect", "world_bounds",
             "horizontal_bounds", "vertical_bounds", "wall_tangent_shift", "window_bottom_shift",
             "door_bottom_z", "window_bottom_z", "embedded_depth", "wall_inner_plane_position",
+            "start", "end", "ray_wall_distance", "sam3d_nearest_wall_distance",
         }
-        return _scale_tree(data, factor, linear, matrix_keys={"canonical_to_world"})
+        return _scale_tree(data, factor, linear, matrix_keys={"canonical_to_world", "transform"})
     else:
         raise ValueError(f"No explicit metric-scale schema for {relative_path}")
     return _scale_tree(data, factor, linear)
@@ -176,7 +189,7 @@ def apply_metric_scale(scene_dir, factor, source_scene_dir=None):
         np.savetxt(staging / "extrinsics" / path.name, scale_extrinsic(np.loadtxt(path), factor))
 
     json_names = [
-        "room_height_estimate.json", "room_bounds_estimate.json", "floor_material.json",
+        "room_height_estimate.json", "room_bounds_estimate.json", "room_layout.json", "floor_material.json",
         "wall_material.json", "wall_candidates.json", "orientation_metrics.json",
         "support_placements.json", "instance_relationships.json", "room_structures.json",
         "structures/structure_manifest.json",

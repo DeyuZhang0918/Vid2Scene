@@ -29,6 +29,8 @@ def main():
     args = parser.parse_args()
     store = SceneRevisionStore(args.scene_dir)
     state = store.current()
+    if (state.get("room") or {}).get("footprint_xy"):
+        raise ValueError("AABB camera-bound repair cannot modify a fitted room perimeter")
     if (state.get("room") or {}).get("camera_containment"):
         raise ValueError("The current revision already has a room-camera containment repair")
     source_report = read_json(store.scene_dir / "room_bounds_estimate.json", {}) or {}

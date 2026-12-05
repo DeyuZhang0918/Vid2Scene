@@ -220,6 +220,8 @@ def process_scene(name, args):
             "--dsh_support_reasoning_effort", "low",
             "--support_surface_backend", "dsh",
             "--alignment_rotation_mode", "yaw",
+            "--agent_backend", args.agent_backend, "--codex_bin", args.codex_bin,
+            "--room_layout_mode", args.room_layout_mode,
         ]
         if args.agent_optimize:
             command.append("--metric_scale")
@@ -246,6 +248,7 @@ def process_scene(name, args):
             "--max-rounds", str(args.agent_rounds),
             "--max-assets-per-round", str(args.agent_max_assets),
             "--model-timeout", "1320",
+            "--agent_backend", args.agent_backend, "--codex_bin", args.codex_bin,
         ]
         agent_started = time.time()
         agent_code = run_logged(
@@ -369,6 +372,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--scene", default="all", choices=["all", *SCENES])
     parser.add_argument("--skip-pipeline", action="store_true")
+    parser.add_argument("--room_layout_mode", "--room-layout-mode", choices=("rectangular", "wall_step"), default="wall_step")
     parser.add_argument("--output_root", default=str(OUTPUT_ROOT),
                         help="Root directory for scene outputs (defaults to outputs/new_batch_stage35)")
     parser.add_argument("--scale-from-root", default=None,
@@ -380,6 +384,8 @@ def main():
     parser.add_argument("--agent-rounds", type=int, default=3)
     parser.add_argument("--agent-max-assets", type=int, default=6)
     parser.add_argument("--agent-workers", type=int, default=3)
+    parser.add_argument("--agent_backend", "--agent-backend", choices=["deepseek", "codex"], default="deepseek")
+    parser.add_argument("--codex_bin", "--codex-bin", default="codex")
     args = parser.parse_args()
     if args.scale_candidates < 1:
         parser.error("--scale-candidates must be positive")

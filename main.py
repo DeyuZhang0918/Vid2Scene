@@ -30,12 +30,13 @@ from src.sp_refinement import (
     upright_instance,
     instance_orientation_metrics,
 )
-from src.deepseek_client import DeepSeekClient
+from src.agent_backend import add_backend_arguments, make_json_client, make_runner
 from src.object_discovery import discover_categories
 from src.relation_utils import make_instance_id, normalize_relationship
 from src.relation_inference import infer_instance_relationships
 from src.visual_spatial_alignment import align_all_instances
 from src.floor_generation import create_textured_floor, extract_floor_points, compute_floor_footprint
+from src.room_layout import create_layout_shell, fit_layout_from_masks
 from src.room_structure import (
     RoomBoundsConfig,
     camera_centers_from_extrinsics,
@@ -62,7 +63,6 @@ from src.structure_sam3d import (
 )
 from src.replacement.instance_replacer import ReplacementConfig, run_stage35_replacement
 from src.replacement.structure_replacer import run_structure_replacements
-from src.replacement.dsh_runner import DshRunner
 from src.support_graph import build_support_edges, topological_order
 from src.support_surfaces import bottom_footprint, choose_surface, extract_surfaces, place_on_surface, scored_candidates
 from src.surface_relation import run_dsh_surface_assignment
@@ -199,7 +199,9 @@ def main(args):
         }
         detected_categories = list(categories_and_relations.keys())
     else:
-        client = DeepSeekClient()
+        client = make_json_client(
+            args.agent_backend, os.path.join(args.output_path, 'agent_calls'), codex_bin=args.codex_bin,
+        )
         detected_categories, discovery_frame_ids = discover_categories(
             vggt_prediction_results['colors'],
             vggt_prediction_results['extrinsics'],
@@ -296,6 +298,17 @@ def main(args):
         f"[Room geometry] height={wall_height:.4f}, source={room_height_report['source']}, "
         f"ceiling_masks={len(ceiling_masks)}"
     )
+    room_layout = None
+    if args.room_layout_mode == 'wall_step' and args.wall_material:
+        from importlib.util import find_spec
+        if find_spec('mapbox_earcut') is None:
+            room_layout = {'status': 'rectangular_fallback', 'reason': 'mapbox_earcut_unavailable'}
+        else:
+            room_layout = fit_layout_from_masks(
+                (floor_lo, floor_hi), wall_height, vggt_prediction_results['world_points'],
+                wall_masks, floor_masks, camera_centers, wall_thickness=args.wall_thickness,
+            )
+    wall_segments = room_layout['walls'] if room_layout and room_layout['status'] == 'wall_step_fitted' else None
     structure_exclusion_masks = {
         category: list(instances) for category, instances in deduplicated_all_masks.items()
     }
@@ -329,12 +342,41 @@ def main(args):
                     segmentation_errors=structure_segmentation_errors,
                     exclusion_tracks=structure_exclusion_masks,
                 )
+            if wall_segments is not None:
+                try:
+                    layout_instances, layout_report, layout_dedup = localize_room_structures(
+                        raw_structure_masks, vggt_prediction_results['intrinsics'],
+                        vggt_prediction_results['extrinsics'], (floor_lo, floor_hi), wall_height,
+                        segmentation_errors=structure_segmentation_errors,
+                        exclusion_tracks=structure_exclusion_masks, wall_segments=wall_segments,
+                    )
+                except (ValueError, FloatingPointError) as error:
+                    room_layout.update(status='rectangular_fallback', reason='structure_projection_failed', error=str(error))
+                    wall_segments = None
+                else:
+                    baseline_sources = {track for item in structure_generation_instances for track in item['source_track_ids']}
+                    layout_sources = {track for item in layout_instances for track in item['source_track_ids']}
+                    lost = sorted(baseline_sources - layout_sources)
+                    if lost:
+                        room_layout.update(status='rectangular_fallback', reason='structure_tracks_lost', lost_tracks=lost)
+                        wall_segments = None
+                    else:
+                        structure_generation_instances, structure_report, structure_dedup_report = \
+                            layout_instances, layout_report, layout_dedup
         except Exception as error:
             structure_report['error'] = repr(error)
             structure_dedup_report['error'] = repr(error)
         save_room_structure_reports(
             args.output_path, structure_report, structure_dedup_report
         )
+    if room_layout is not None:
+        room_layout.update(height=wall_height, height_source=room_height_report['source'])
+        if wall_segments is None:
+            room_layout.pop('footprint_xy', None)
+            room_layout.pop('walls', None)
+        with open(os.path.join(args.output_path, 'room_layout.json'), 'w') as file:
+            json.dump(room_layout, file, indent=2)
+        print(f"[Room geometry] wall_step: {room_layout['status']} ({room_layout.get('reason', 'accepted')})")
 
     # stage 3: Optimal-view asset generation
 
@@ -384,7 +426,7 @@ def main(args):
     structure_generated, structure_masks, structure_optimal_ids, structure_mesh_report = \
         deduplicate_structure_assets(
             structure_generated, structure_masks, structure_optimal_ids,
-            enabled=not args.disable_mesh_dedup, wall_height=wall_height,
+            enabled=not args.disable_mesh_dedup, wall_height=wall_height, wall_segments=wall_segments,
         )
     structure_dedup_report['post_sam3d_mesh'] = structure_mesh_report
     print(
@@ -396,7 +438,8 @@ def main(args):
         review_report = write_disabled_review(args.output_path)
     else:
         try:
-            review_runner = DshRunner(
+            review_runner = make_runner(
+                args.agent_backend, codex_bin=args.codex_bin,
                 dsh_bin=args.dsh_bin,
                 permission_mode=args.dsh_permission_mode,
                 reasoning_effort=args.dsh_review_reasoning_effort,
@@ -457,6 +500,8 @@ def main(args):
         model_timeout=args.replacement_model_timeout,
         max_attempts=args.replacement_max_attempts,
         bbox_tolerance=args.replacement_bbox_tolerance,
+        agent_backend=args.agent_backend,
+        codex_bin=args.codex_bin,
         dsh_bin=args.dsh_bin,
         dsh_permission_mode=args.dsh_permission_mode,
         dsh_reasoning_effort=args.dsh_reasoning_effort,
@@ -509,7 +554,7 @@ def main(args):
         category: all_instances.pop(category, []) for category in STRUCTURE_CATEGORIES
     }
     structure_instances, rejected_structure_poses = constrain_structure_assets(
-        structure_generated, wall_height
+        structure_generated, wall_height, wall_segments
     )
     structure_report['method'] = 'sam3d_complete_mesh_with_wall_constraints'
     structure_report['wall_height'] = wall_height
@@ -530,11 +575,13 @@ def main(args):
     # The same frozen bounds drive Stage 5 snapping, structures, floor and walls.
 
     # Stage 5: Semantic-Aware Scene Refinement
-    needs_deepseek_relations = not args.category_path or any(
-        relationship in {'supported_by_other_objects', 'attached_to_other_objects'}
+    needs_agent_relations = not args.category_path or any(
+        relationship in {None, 'supported_by_other_objects', 'attached_to_other_objects'}
         for relationship in categories_and_relations.values()
     )
-    relation_client = DeepSeekClient() if needs_deepseek_relations else None
+    relation_client = make_json_client(
+        args.agent_backend, os.path.join(args.output_path, 'agent_calls'), codex_bin=args.codex_bin,
+    ) if needs_agent_relations else None
     instance_relationships = infer_instance_relationships(
         deduplicated_all_masks,
         all_optimal_frame_ids,
@@ -542,6 +589,7 @@ def main(args):
         vggt_prediction_results['colors'],
         relation_client,
         args.output_path,
+        replacement_assets=replacement_manifest.get('instances'),
     )
     # Candidate walls are retained for future use (for example, room-layout
     # validation), but Stage 5 now snaps to the final floor-perimeter walls.
@@ -573,12 +621,14 @@ def main(args):
                     instance_info,
                     (floor_lo, floor_hi),
                     camera_pos=camera_pos,
+                    wall_segments=wall_segments,
                 )
             elif relationship == "attached_to_wall":
                 instance_info = refine_attached_to_wall_object(
                     instance_info,
                     (floor_lo, floor_hi),
                     camera_pos=camera_pos,
+                    wall_segments=wall_segments,
                 )
             else:
                 # Object-supported targets, ceiling-hung objects and ambiguous
@@ -600,7 +650,8 @@ def main(args):
     )
     support_assignments = {}
     if effective_support_of and args.support_surface_backend == 'dsh':
-        support_dsh_runner = DshRunner(
+        support_dsh_runner = make_runner(
+            args.agent_backend, codex_bin=args.codex_bin,
             dsh_bin=args.dsh_bin,
             permission_mode=args.dsh_permission_mode,
             reasoning_effort=args.dsh_support_reasoning_effort,
@@ -649,7 +700,8 @@ def main(args):
                 'new_bottom_z': _instance_bottom_z(instance_info),
             })
         else:
-            selected_by = 'dsh' if assignment.get('support_surface_id') == surface['id'] else 'geometric'
+            agent_label = 'codex' if args.agent_backend == 'codex' else 'dsh'
+            selected_by = agent_label if assignment.get('support_surface_id') == surface['id'] else 'geometric'
             instance_info, placement = place_on_surface(
                 instance_info,
                 surface,
@@ -759,6 +811,12 @@ def main(args):
             instance_relationships[instance_id]['final_up_tilt_deg'] = metrics['up_tilt_deg']
             instance_relationships[instance_id]['final_forward_elevation_deg'] = metrics['forward_elevation_deg']
             instance_relationships[instance_id]['orientation_refinement'] = metrics.get('orientation_refinement')
+            if wall_segments is not None and metrics['relationship'] in {'attached_to_wall', 'embedded_in_wall'}:
+                orientation = metrics.get('orientation_refinement') or {}
+                if orientation.get('wall_id') and not orientation.get('wall_snap_skipped'):
+                    instance_relationships[instance_id]['wall_id'] = orientation['wall_id']
+                else:
+                    instance_relationships[instance_id]['wall_binding_status'] = 'unresolved'
     with open(os.path.join(args.output_path, 'instance_relationships.json'), 'w') as file:
         json.dump(instance_relationships, file, indent=2, ensure_ascii=False)
 
@@ -845,12 +903,22 @@ def main(args):
             tile_size=args.floor_tile_size,
             xy_bounds=(floor_lo, floor_hi),
         )
-        scene.add_geometry(floor, geom_name='floor', node_name='floor')
+        if wall_segments is None:
+            scene.add_geometry(floor, geom_name='floor', node_name='floor')
+        else:
+            shell, wall_material_info = create_layout_shell(
+                room_layout, wall_height, room_height_report['source'], floor_info, floor.visual.material,
+                args.wall_material, args.wall_thickness, args.wall_tile_size, structure_openings,
+            )
+            for name, mesh in shell.items():
+                scene.add_geometry(mesh, geom_name=name, node_name=name)
+            floor_info.update(xy_bounds=wall_material_info['floor_xy_bounds'],
+                              footprint_xy=room_layout['footprint_xy'], xy_bounds_source='wall_step')
         floor_info['exported_coordinate_system'] = 'glb_y_up'
         with open(os.path.join(args.output_path, 'floor_material.json'), 'w') as file:
             json.dump(floor_info, file, indent=2)
         print(f"Added textured floor: {floor_info}")
-    if args.wall_material:
+    if args.wall_material and wall_segments is None:
         wall_meshes, wall_material_info = create_textured_walls(
             floor,
             base_scene_bounds,
@@ -866,10 +934,11 @@ def main(args):
         for wall in wall_meshes:
             name = wall.metadata['name']
             scene.add_geometry(wall, geom_name=name, node_name=name)
+    if args.wall_material:
         wall_material_info['exported_coordinate_system'] = 'glb_y_up'
         with open(os.path.join(args.output_path, 'wall_material.json'), 'w') as file:
             json.dump(wall_material_info, file, indent=2)
-        print(f"Added {len(wall_meshes)} textured wall pieces using {args.wall_material}")
+        print(f"Added {wall_material_info['wall_mesh_count']} textured wall pieces using {args.wall_material}")
     for structure_id, parts in structure_parts_by_id.items():
         entry = structure_manifest['instances'][structure_id]
         root = object_root_name(structure_id)
@@ -920,8 +989,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Vid2Scene pipeline")
     parser.add_argument("--input_video", type=str, default='./assets/example/hallway.mp4', help="Path to input video file or directory of images")
     parser.add_argument("--output_path", type=str, default='./outputs/hallway', help="Directory to save output results")
-    parser.add_argument("--category_path", type=str, default=None, help="Optional JSON override for categories and relationships; omit for DeepSeek discovery")
-    parser.add_argument("--discovery_frames", type=int, default=20, help="Number of spatially distributed frames for DeepSeek category discovery")
+    parser.add_argument("--category_path", type=str, default=None, help="Optional JSON override for categories and relationships. Omit to discover categories with the selected agent backend.")
+    parser.add_argument("--discovery_frames", type=int, default=20, help="Number of spatially distributed frames for category discovery")
     parser.add_argument("--alignment_radius", type=int, default=2, help="Temporal radius of views used for visual-spatial alignment")
     parser.add_argument("--alignment_iterations", type=int, default=3, help="Maximum render-match-optimize iterations per instance")
     parser.add_argument("--alignment_rotation_mode", type=str, default="yaw", choices=["yaw", "full"], help="Stage 4 Umeyama rotation constraint: yaw only (around world +Z) or full rotation")
@@ -945,12 +1014,13 @@ if __name__ == "__main__":
     parser.add_argument("--door_depth", type=float, default=0.08, help="Fallback door depth when the SAM3D mesh has a degenerate depth")
     parser.add_argument("--window_depth", type=float, default=0.06, help="Fallback window depth when the SAM3D mesh has a degenerate depth")
     parser.add_argument("--room_bounds_mode", type=str, default="hybrid", choices=["hybrid", "floor_footprint"], help="Room AABB bounds source: hybrid (SAM wall planes, per-side floor-footprint fallback) or legacy floor footprint")
-    # Stage 3.5 procedural replacement (Seedream front view + DSH + sand3d).
+    parser.add_argument("--room_layout_mode", "--room-layout-mode", default="wall_step", choices=("rectangular", "wall_step"), help="Room shell shape. Fit supported orthogonal wall and corner changes by default.")
+    # Stage 3.5 procedural replacement (Seedream front views and agent-driven sand3d modeling).
     parser.add_argument("--disable_replacement", action="store_true", help="Keep SAM3D meshes and skip Stage 3.5 replacement")
-    parser.add_argument("--replacement_workers", type=int, default=3, help="Parallel image-generation / DSH modeling jobs")
-    parser.add_argument("--replacement_timeout", type=int, default=1200, help="Timeout in seconds for instance-review or Stage 5 surface-selection DSH jobs")
+    parser.add_argument("--replacement_workers", type=int, default=3, help="Parallel image-generation and modeling jobs")
+    parser.add_argument("--replacement_timeout", type=int, default=1200, help="Timeout in seconds for instance review and Stage 5 surface selection jobs")
     parser.add_argument("--replacement_model_timeout", type=int, default=1320, help="Timeout in seconds for one candidate-selecting sand3d modeling job (default 22 minutes)")
-    parser.add_argument("--replacement_max_attempts", type=int, default=3, help="Maximum DSH modeling attempts per instance; a timeout lowers the reasoning effort for the next attempt (max -> high -> low)")
+    parser.add_argument("--replacement_max_attempts", type=int, default=3, help="Maximum modeling attempts per instance. DSH lowers reasoning effort on timeout, while Codex keeps xhigh.")
     parser.add_argument("--replacement_bbox_tolerance", type=float, default=0.10, help="Relative per-axis tolerance for accepting a replacement GLB")
     parser.add_argument("--image_size", type=str, default="2K", help="Seedream output size parameter")
     parser.add_argument("--image_watermark", action="store_true", help="Request a watermark on generated front views (off by default)")
@@ -960,12 +1030,13 @@ if __name__ == "__main__":
     parser.add_argument("--dsh_reasoning_effort", type=str, default="max", choices=["off", "low", "high", "max"], help="DSH reasoning effort for modeling jobs (max by default)")
     parser.add_argument("--dsh_review_reasoning_effort", type=str, default="high", choices=["off", "low", "high", "max"], help="DSH reasoning effort for the unified post-SAM3D instance review")
     parser.add_argument("--dsh_support_reasoning_effort", type=str, default="low", choices=["off", "low", "high", "max"], help="DSH reasoning effort for Stage 5 surface selection")
-    parser.add_argument("--support_surface_backend", type=str, default="dsh", choices=["dsh", "geometric"], help="Backend for choosing the supporting surface in Stage 5")
+    parser.add_argument("--support_surface_backend", type=str, default="dsh", choices=["dsh", "geometric"], help="Stage 5 surface selection mode. The dsh option uses the selected agent backend.")
     parser.add_argument("--support_sink", type=float, default=0.0, help="Optional downward offset when placing an object on a soft surface (meters)")
     parser.add_argument("--support_xy_snap", action=argparse.BooleanOptionalAction, default=True, help="Allow a bounded XY snap when the reconstructed target sits just off its support")
     parser.add_argument("--support_xy_max_shift", type=float, default=0.30, help="Maximum XY snap distance in meters")
     parser.add_argument("--support_min_overlap", type=float, default=0.05, help="Minimum target-footprint overlap ratio for accepting a surface candidate")
     parser.add_argument("--support_min_overlap_for_no_snap", type=float, default=0.5, help="Below this overlap ratio the optional XY snap is applied")
+    add_backend_arguments(parser)
     args = parser.parse_args()
 
     if not os.path.exists(args.input_video):

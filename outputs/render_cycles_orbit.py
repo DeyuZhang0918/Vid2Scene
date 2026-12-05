@@ -174,6 +174,8 @@ def main():
     ensure_vertex_color_materials(imported_meshes)
     for obj in imported_meshes:
         bounds.extend(obj.matrix_world @ Vector(corner) for corner in obj.bound_box)
+        if obj.name.split('.')[0] == 'ceiling':
+            obj.hide_render = True
     lo = Vector(tuple(min(point[axis] for point in bounds) for axis in range(3)))
     hi = Vector(tuple(max(point[axis] for point in bounds) for axis in range(3)))
     center = (lo + hi) / 2

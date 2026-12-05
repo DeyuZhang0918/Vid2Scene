@@ -165,25 +165,30 @@ Agent 的文字总结、bbox 合格或视频能解码都不是单独的外观验
 
 ## 12. 组件级场景图
 
-`src/scene_structure_graph.py` 生成 `scene_structure_graph.json`。它以 `floor` 为唯一几何根节点，边方向为子节点指向其主要支撑或附着对象，只允许：
+场景图以 `floor` 为根。每个已解析物体有一条 `supported_by` 或 `attached_to` 主边，零件通过装配边连接所属物体。墙面附着使用有限墙段 ID。独立外壳导出对应的墙段图，矩形场景使用原有四个 ID。旧版主关系图仍可校验。
 
-- `supported_by`：物体由地板或某个 sand3d 组件支撑；
-- `attached_to`：sand3d 组件归属于所属装配体，或物体附着到墙面、天花板、挂钩等组件。
-
-每个对象至多有一个主关系；组件的 `attachment_kind=assembly` 与独立物体的悬挂/附着通过同一类型表达。`support_component_id` 与 Stage 5 实际选中的 `surface_id`、部件和落面结果一致，不能仅靠物体类别猜测。旧 `support_graph.json` 仍用于物体级拓扑排序，不能替代新图。
-
-无法确定关系的对象记录为 `unresolved` 且不添加出边。只有 AABB 或普通网格回退时保留 `object_fallback` 支撑，并明确警告；这些情况都不伪造成已解析的组件支撑。校验检查唯一出边、组件归属、端点、环、floor 可达性、边类型和 state/revision 一致性。
-
-主流程导出后始终写入该图；`scene_state.json` 和每个 revision 同步保存。Agent 的 Critic、Planner、Modeler 获得相关对象的图关系，资产/支撑面修改、接受和回滚后重建。图中只存拓扑与语义，不存世界坐标，因此 MoGe-3 统一缩放无需改变边。
-
-离线分析和安装：
+次要接触有 `touching` 和 `leans_against` 两种。前者检查相对表面接触，后者还检查主支撑和近竖直侧向接触。校验基于导出 GLB 的三角网格，并记录间隙、采样穿插量和取样方法。次要边不参与主关系排序和跟随传播。模型提议经几何校验后进入 `observed`。显式复核的 `required` 接触必须在修订后保持，破坏该接触的修订无法通过验收。测量值保存在状态和验证报告中，场景图保留语义和证据来源。
 
 ```bash
-python outputs/scene_structure_graph_tool.py outputs/<scene> --check \
-  --instance 'throw pillow:0'
+python outputs/scene_structure_graph_tool.py outputs/<scene> --check --instance 'throw pillow:0'
+python outputs/scene_structure_graph_tool.py outputs/<source_scene> \
+  --room-layout outputs/<rebuilt_room>/room_layout.json --check
 python outputs/scene_structure_graph_tool.py outputs/<scene> \
-  --output-dir outputs/<scene>/scene_graph_analysis --check
-python outputs/scene_structure_graph_tool.py outputs/<scene> --write --check
+  --contacts reviewed_contacts.json --write --check
+```
+
+`--contacts` 提供完整的次要接触数组。例子中的目标使用物体 ID 和部件名。替换已安装的接触集前会验证所有输入项。
+
+```json
+[
+  {
+    "source": "throw pillow:2",
+    "target": "sofa:1/back_cushion_left_pad",
+    "type": "touching",
+    "enforcement": "observed",
+    "evidence": {"source": "review", "reason": "复核了抱枕与靠背的接触。"}
+  }
+]
 ```
 
 `outputs/validate_stage35.py` 同时校验该图；旧输出缺少图时可从当前 state 重建，但会标记 `rebuilt_legacy`。

@@ -2,7 +2,7 @@
 
 The same background-removed cutout and original room-photo crop produce three
 independent candidates with one occlusion-completion/canonical-front prompt.
-The DSH sand3d modeler inspects all candidates and original evidence, then writes
+The sand3d modeler inspects all candidates and original evidence, then writes
 the selection; this client validates its paths/hashes and exports front_view.png.
 
 Configuration is read from the environment (see .env.example):
@@ -163,6 +163,24 @@ class SeedreamFrontView:
             return self.base_url
         return f"{self.base_url}/images/generations"
 
+    def _download_image(self, url):
+        last_error = None
+        for attempt in range(self.max_attempts):
+            try:
+                response = requests.get(url, timeout=min(self.timeout, 90))
+                response.raise_for_status()
+                with Image.open(io.BytesIO(response.content)) as decoded:
+                    decoded.verify()
+                return response.content
+            except OSError as error:
+                response = getattr(error, "response", None)
+                last_error = response.status_code if response is not None else type(error).__name__
+                if response is not None and 400 <= response.status_code < 500 and response.status_code != 429:
+                    break
+                if attempt + 1 < self.max_attempts:
+                    time.sleep(2 ** attempt)
+        raise OSError(f"Seedream image download failed ({last_error})")
+
     def _request(self, prompt, images, mime="image/jpeg"):
         """Send one multi-image generation request.
 
@@ -176,7 +194,7 @@ class SeedreamFrontView:
             "model": self.model,
             "prompt": prompt,
             "size": self.size,
-            "response_format": "url",
+            "response_format": "b64_json",
             "watermark": self.watermark,
             "image": [
                 f"data:{mime};base64," + base64.b64encode(image_bytes).decode("ascii")
@@ -186,6 +204,7 @@ class SeedreamFrontView:
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         last_error = None
         for attempt in range(self.max_attempts):
+            response = None
             try:
                 response = requests.post(
                     self._generation_url(),
@@ -193,16 +212,23 @@ class SeedreamFrontView:
                 )
                 if response.status_code == 429 or response.status_code >= 500:
                     raise requests.HTTPError(f"HTTP {response.status_code}: {response.text[:400]}")
+                if (response.status_code in (400, 422) and payload["response_format"] == "b64_json"
+                        and "response_format" in response.text.lower()):
+                    payload["response_format"] = "url"
+                    last_error = "Seedream endpoint requested URL output"
+                    continue
                 response.raise_for_status()
                 body = response.json()
-                url = body["data"][0]["url"]
-                image = requests.get(url, timeout=self.timeout).content
-                if not image:
-                    raise RuntimeError("empty image response")
+                item = body["data"][0]
+                image = (base64.b64decode(item.pop("b64_json"), validate=True)
+                         if item.get("b64_json") else self._download_image(item["url"]))
+                with Image.open(io.BytesIO(image)) as decoded:
+                    decoded.verify()
                 return image, body
-            except (requests.RequestException, KeyError, IndexError, TypeError, ValueError, RuntimeError) as exc:
+            except (OSError, KeyError, IndexError, TypeError, ValueError, RuntimeError) as exc:
                 last_error = exc
-                if isinstance(exc, requests.HTTPError) and exc.response is not None and 400 <= exc.response.status_code < 500:
+                if (isinstance(exc, requests.HTTPError) and response is not None and exc.response is response
+                        and 400 <= response.status_code < 500):
                     break
                 if attempt + 1 < self.max_attempts:
                     time.sleep(2 ** attempt)
@@ -231,20 +257,24 @@ class SeedreamFrontView:
         except (OSError, json.JSONDecodeError):
             return None
 
-    def _cache_matches(self, metadata, category, input_sha256):
+    def _cache_matches(self, metadata, category, input_sha256, *, allow_partial=False):
         if not isinstance(metadata, dict) or metadata.get("candidate_schema") != CANDIDATE_SCHEMA:
             return False
         expected = {
             "category": category, "model": self.model, "input_mode": INPUT_MODE,
             "prompt_digest": PROMPT_DIGEST, "candidate_count": self.candidate_count,
-            "input_sha256": input_sha256,
+            "input_sha256": input_sha256, "size": self.size, "watermark": self.watermark,
         }
         if any(metadata.get(key) != value for key, value in expected.items()):
             return False
         candidates = metadata.get("candidates") or []
-        if len(candidates) != self.candidate_count:
+        if not isinstance(candidates, list) or not len(candidates) <= self.candidate_count:
+            return False
+        if not allow_partial and len(candidates) != self.candidate_count:
             return False
         for index, candidate in enumerate(candidates):
+            if not isinstance(candidate, dict):
+                return False
             path = candidate.get("path")
             if (
                 candidate.get("candidate_id") != f"candidate_{index}"
@@ -264,7 +294,7 @@ class SeedreamFrontView:
 
         Every request uses the same two input images and the same occlusion-completion
         prompt. Transport retries belong to ``_request``; appearance and aspect never
-        trigger extra aesthetic candidates. The DSH modeler makes the final choice.
+        trigger extra aesthetic candidates. The modeler makes the final choice.
         """
         out_dir = os.path.abspath(out_dir)
         os.makedirs(out_dir, exist_ok=True)
@@ -300,7 +330,24 @@ class SeedreamFrontView:
 
         prompt = PROMPT.format(category=category)
         records = []
-        for index in range(self.candidate_count):
+        if self._cache_matches(cached, category, input_sha256, allow_partial=True):
+            records = list(cached.get("candidates") or [])
+        metadata = {
+            "candidate_schema": CANDIDATE_SCHEMA,
+            "model": self.model, "base_url": self.base_url, "category": category,
+            "size": self.size, "watermark": self.watermark,
+            "input_mode": INPUT_MODE, "prompt_digest": PROMPT_DIGEST,
+            "base_prompt": prompt, "candidate_count": self.candidate_count,
+            "input_sha256": input_sha256,
+            "input_images": {
+                "order": [name for name, _ in source_images],
+                "cutout": cutout_path, "reference_crop": crop_path if reference_crop is not None else None,
+            },
+            "reference_cutout": cutout_path,
+            "reference_crop": crop_path if reference_crop is not None else None,
+            "candidates": records, "attempts": records,
+        }
+        for index in range(len(records), self.candidate_count):
             started = time.time()
             image_bytes_out, _ = self._request(prompt, image_bytes_list)
             raw_path = os.path.join(out_dir, f"front_view_candidate_{index}.png")
@@ -320,23 +367,10 @@ class SeedreamFrontView:
                 "fill": round(float(fill), 3),
                 "sha256": self._file_sha256(raw_path),
             })
-        metadata = {
-            "candidate_schema": CANDIDATE_SCHEMA,
-            "model": self.model, "base_url": self.base_url, "category": category,
-            "size": self.size, "watermark": self.watermark,
-            "input_mode": INPUT_MODE, "prompt_digest": PROMPT_DIGEST,
-            "base_prompt": prompt, "candidate_count": self.candidate_count,
-            "input_sha256": input_sha256,
-            "input_images": {
-                "order": [name for name, _ in source_images],
-                "cutout": cutout_path, "reference_crop": crop_path if reference_crop is not None else None,
-            },
-            "reference_cutout": cutout_path,
-            "reference_crop": crop_path if reference_crop is not None else None,
-            "candidates": records, "attempts": records,
-        }
-        with open(manifest_path, "w") as file:
-            json.dump(metadata, file, indent=2, ensure_ascii=False)
+            temporary = manifest_path + ".tmp"
+            with open(temporary, "w") as file:
+                json.dump(metadata, file, indent=2, ensure_ascii=False)
+            os.replace(temporary, manifest_path)
         return {
             "candidates": records, "metadata": metadata, "meta_path": manifest_path,
             "input_mode": INPUT_MODE, "cached": False,

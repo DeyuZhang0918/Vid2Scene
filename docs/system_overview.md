@@ -67,7 +67,7 @@ MASt3R 与迭代渲染进一步优化物体位姿。随后：
 
 ### 组件级场景图
 
-`scene_structure_graph.json` 以 `floor` 为根，只保留 `supported_by` 和 `attached_to` 两种边。sand3d 部件通过 `attached_to` 归属于所属对象；物体则由地板或实际选中的部件支撑，也可以附着到墙面、天花板或另一个物体的组件。每个对象至多有一个主支撑/附着目标，未确定的关系保留为 `unresolved`，物体级回退明确标为 `object_fallback`，不会为了补齐图而虚构组件。
+`scene_structure_graph.json` 以 `floor` 为根。每个已解析对象有一条主支撑或主附着边，类型为 `supported_by` 或 `attached_to`。独立外壳的墙段可以直接作为附着目标。图也记录通过网格校验的次要接触 `touching` 和 `leans_against`。次要接触用于校验，不参与跟随传播。未确定的主关系保留为 `unresolved`，物体级回退标为 `object_fallback`。
 
 这份图与 Stage 5 的 `support_component_id`、实际支撑面和 revision 同步更新，并作为 Critic、Planner、Modeler 的语义上下文。`outputs/scene_structure_graph_tool.py` 支持离线构建、校验和逐对象分析。
 
