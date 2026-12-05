@@ -70,6 +70,9 @@ SCHEMAS = {
         shape_improved=_BOOL, material_improved=_BOOL, placement_improved=_BOOL, structure_ok=_BOOL,
         observation=_STRING, remaining_issues=_array(_STRING),
     ),
+    "room_material_review": _object(choices=_array(_object(
+        surface=_STRING, variant={"type": "integer"}, reason=_STRING,
+    ))),
 }
 
 

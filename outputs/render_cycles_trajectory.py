@@ -77,10 +77,51 @@ def _camera_matrix(extrinsic):
     return matrix, center
 
 
+def _kelvin_color(temperature):
+    k = temperature / 100.
+    if k <= 66.:
+        red = 255.
+        green = 99.4708025861 * math.log(k) - 161.1195681661
+        blue = 0. if k <= 19. else 138.5177312231 * math.log(k - 10.) - 305.0447927307
+    else:
+        red = 329.6987274469 * (k - 60.) ** -.1332047592
+        green = 288.1221695283 * (k - 60.) ** -.0755148492
+        blue = 255.
+    srgb = np.clip(np.array([red, green, blue]) / 255., 0., 1.)
+    return np.where(srgb <= .04045, srgb / 12.92, ((srgb + .055) / 1.055) ** 2.4)
+
+
+def _capture_lamps(scene, rig):
+    for index, light in enumerate(rig["lights"]):
+        kind = light["type"]
+        watts = float(light["watts"])
+        kelvin = float(light["kelvin"])
+        position, target = np.asarray(light["position"]), np.asarray(light["target"])
+        if (kind not in {"AREA", "SPOT"} or not 0 < watts <= 3000 or not 1500 <= kelvin <= 15000
+                or position.shape != (3,) or target.shape != (3,)
+                or not np.all(np.isfinite([position, target])) or np.linalg.norm(target - position) < .001):
+            raise ValueError(f"Invalid capture light at index {index}")
+        data = bpy.data.lights.new(f"Capture light {index + 1} ({light['anchor']})", kind)
+        data.energy = watts
+        data.color = _kelvin_color(kelvin)
+        if kind == "AREA":
+            data.shape = "RECTANGLE"
+            data.size, data.size_y = light["size_m"]
+        else:
+            data.spot_size = math.radians(light["spot_degrees"])
+            data.spot_blend = .80
+            data.shadow_soft_size = .08
+        node = bpy.data.objects.new(data.name, data)
+        scene.collection.objects.link(node)
+        node.location = Vector(position)
+        node.rotation_euler = (Vector(target) - node.location).to_track_quat('-Z', 'Y').to_euler()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('scene_dir', help='Pipeline output directory containing final_scene.glb')
     parser.add_argument('mp4', help='Output MP4 path')
+    parser.add_argument('--glb', type=Path, help='Render an alternate GLB using this scene’s capture cameras')
     parser.add_argument('--width', type=int, default=1184)
     parser.add_argument('--height', type=int, default=896)
     parser.add_argument('--fps', type=int, default=10)
@@ -89,7 +130,9 @@ def main():
     parser.add_argument('--threads', type=int, default=12)
     parser.add_argument('--step', type=int, default=1, help='Render every Nth captured frame')
     parser.add_argument('--limit', type=int, default=0, help='Maximum number of frames to render (0 = all)')
+    parser.add_argument('--frames', type=int, nargs='+', help='Explicit captured frame IDs, in render order')
     parser.add_argument('--preview', default=None)
+    parser.add_argument('--light-rig', type=Path, help='Optional capture-inspired light recipe')
     parser.add_argument('--world_color', type=float, nargs=3, default=[0.62, 0.64, 0.68],
                         help='World background RGB used for the open top of the reconstructed room')
     parser.add_argument('--world_strength', type=float, default=0.7)
@@ -100,7 +143,7 @@ def main():
         raise ValueError('Width, height, fps, samples, and step must be positive')
 
     scene_dir = Path(args.scene_dir).resolve()
-    glb_path = scene_dir / 'final_scene.glb'
+    glb_path = args.glb.resolve() if args.glb else scene_dir / 'final_scene.glb'
     if not glb_path.is_file():
         raise FileNotFoundError(f'Missing {glb_path}')
     extrinsic_paths = sorted(
@@ -113,9 +156,14 @@ def main():
     )
     if not extrinsic_paths or len(extrinsic_paths) != len(intrinsic_paths):
         raise ValueError('Extrinsic and intrinsic frame counts must match and be nonzero')
-    frame_ids = list(range(0, len(extrinsic_paths), args.step))
-    if args.limit > 0:
-        frame_ids = frame_ids[:args.limit]
+    if args.frames is not None:
+        if args.step != 1 or args.limit or not set(args.frames) <= set(range(len(extrinsic_paths))):
+            parser.error('--frames must contain valid capture frame IDs and cannot be combined with --step or --limit')
+        frame_ids = args.frames
+    else:
+        frame_ids = list(range(0, len(extrinsic_paths), args.step))
+        if args.limit > 0:
+            frame_ids = frame_ids[:args.limit]
     output_path = Path(args.mp4).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     preview_path = Path(args.preview).resolve() if args.preview else output_path.with_suffix('.png')
@@ -143,7 +191,8 @@ def main():
     center = (lo + hi) / 2
     target = Vector((center.x, center.y, lo.z + (hi.z - lo.z) * 0.42))
     radius = math.hypot(hi.x - lo.x, hi.y - lo.y) * 0.95
-    light_scale = (radius / 3) ** 2
+    rig = json.loads(args.light_rig.read_text()) if args.light_rig else None
+    light_scale = (radius / 3) ** 2 * (rig["studio_fill_fraction"] if rig else 1.)
     source_width, source_height = _read_source_size(scene_dir)
     print(
         f'Blender meshes: {len(imported_meshes)}; bounds: {tuple(lo)} to {tuple(hi)}; '
@@ -162,14 +211,18 @@ def main():
     add_area_light(scene, 'Key', (center.x - radius, center.y - radius, hi.z + 1.8 * radius), target, 700 * light_scale, 1.8 * radius)
     add_area_light(scene, 'Fill', (center.x + radius, center.y + 0.5 * radius, hi.z + 1.3 * radius), target, 400 * light_scale, 1.5 * radius)
     add_area_light(scene, 'Top', (center.x, center.y, hi.z + 2 * radius), target, 300 * light_scale, 1.5 * radius)
+    if rig:
+        _capture_lamps(scene, rig)
 
     world = bpy.data.worlds.new('TrajectoryWorld')
     world.use_nodes = True
     background = world.node_tree.nodes.get('Background')
     background.inputs['Color'].default_value = (*args.world_color, 1.0)
-    background.inputs['Strength'].default_value = args.world_strength
+    background.inputs['Strength'].default_value = rig["world_strength"] if rig else args.world_strength
     scene.world = world
     scene.view_settings.view_transform = 'AgX'
+    if rig:
+        scene.view_settings.exposure = rig["exposure"]
     scene.render.resolution_x = args.width
     scene.render.resolution_y = args.height
     scene.render.resolution_percentage = 100
@@ -245,6 +298,7 @@ def main():
     report_path = output_path.with_name(output_path.stem + '_camera_wall_visibility.json')
     report_path.write_text(json.dumps({
         'scene_dir': str(scene_dir),
+        'light_rig': str(args.light_rig.resolve()) if args.light_rig else None,
         'glb_modified': False,
         'camera_trajectory_modified': False,
         'corrections': camera_wall_corrections,

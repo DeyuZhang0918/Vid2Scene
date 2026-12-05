@@ -209,6 +209,65 @@ contacts also gate acceptance of scene revisions. Use
 `--room-layout` for an offline shell, and `--contacts` to supply reviewed
 contact records. See [the graph contract](docs/implementation_details.md#12-组件级场景图).
 
+### Fit room shell materials from cached captures
+
+For an existing metric-scaled scene with saved RGB-D and room-shell masks,
+rectify the visible shell into per-surface reference images and fit materials
+without rerunning reconstruction. Online searches and unqualified asset IDs
+use **ambientCG** by default. Choose Poly Haven with
+`--material-library polyhaven`. Candidates also accept local PBR directories
+and qualified IDs such as `polyhaven:wood_floor` or `ambientcg:WoodFloor046`,
+so one run can compare candidates from both libraries. Repeat
+`--floor-candidate` or use `--floor-query` to search the selected library.
+Walls default to matte paint
+with color estimated from the capture. Use `--wall-candidate` for a textured
+finish.
+
+```bash
+python outputs/rebuild_room_materials.py outputs/<metric_scene> outputs/<materials_run> \
+  --floor-candidate materials/WoodFloor007_2K-PNG --floor-candidate WoodFloor046
+python outputs/compare_room_materials.py outputs/<materials_run>
+```
+
+For a Poly Haven comparison on the same source scene:
+
+```bash
+python outputs/rebuild_room_materials.py outputs/<metric_scene> outputs/<polyhaven_run> \
+  --material-library polyhaven --floor-candidate wood_floor --wall-candidate white_plaster_02
+python outputs/compare_room_materials.py outputs/<polyhaven_run> --reference-run outputs/<materials_run>
+```
+
+Poly Haven textures come from the [Poly Haven API](https://polyhaven.com/our-api).
+The material report records the provider and source URL for each selected texture.
+
+The new directory contains a material-only `final_scene.glb`, a standalone
+`room_shell.glb`, reference images with coverage masks and a material report.
+`--complete-ceiling` adds a well-observed missing ceiling to the standalone
+shell at the measured height. The comparison tool renders held-out capture
+views with matched lighting and reports visible surface color errors. Fitted
+colors reflect capture appearance, and normal and roughness maps come from the
+material donors.
+
+For refinements after the first material pass, add `--fit-seams` to measure
+floor seam pitch, orientation and offset from the rectified evidence. Use
+`--floor-pattern carpet_tiles` for square carpet tiles. `--detect-trim`
+looks for supported rails and skirting on each wall using repeat observations
+and depth checks. `--trim-candidate polyhaven:oak_veneer_01` supplies a wood
+donor for the detected regions.
+
+`--review-materials` renders up to three variants and uses a bounded Codex
+review of the capture pairs and surface reference images. The program
+validates the selected variant per surface and saves the evidence and reasons
+under `review/`. It keeps the initial fit if the review fails. With review
+enabled, frames with IDs modulo five equal to one are reserved for review
+and IDs equal to two are reserved for the final comparison.
+
+`compare_room_materials.py --capture-lighting` renders the same fitted GLB
+under studio and capture-inspired lighting. The latter places approximate
+lights using reconstructed window and lamp positions. Its recipes and renders
+are saved under `lighting_preview/`. Lamp power and color temperature are
+rendering priors.
+
 ## Validation
 
 Run the focused placement and physics checks with
