@@ -381,6 +381,8 @@ pytest sam3/perflib/tests/tests.py
 
 The optional `src/scene_agent/` stage runs after MoGe-3 calibration and before final batch rendering. Use `outputs/run_scene_agents.py <metric_scene> --max-rounds N` to optimize an existing export or `outputs/run_stage35_batch.py --agent-optimize --agent-rounds N` for the integrated batch. The cap defaults to three, and the coordinator can stop early when no actionable candidates are available outside cooldown. In the batch runner, `--skip-pipeline --agent-optimize --agent-rounds 0` renders an existing export without optimization attempts. `agent_optimization/<run_id>/run_report.json` records the effective cap, rounds and final revision. Round indices in the JSON start at zero.
 
+Optional `--routing swarm` lets role Agents request handoffs for a scoped object and base revision. The runtime validates destinations, resolves original-track evidence through the review ID mapping, and keeps candidate acceptance in the serial revision workflow. Use a fresh run ID. `handoffs.json` audits routing and evidence provenance. `agent_budget.json` records job starts and reported usage. Swarm defaults to at most 100 job starts, 60 handoffs per run, and 4 per object per round. The optional metered-token threshold stops new jobs once reported uncached input plus output reaches the threshold. In-flight work may finish above the threshold. The batch equivalent is `--agent-routing swarm` with the corresponding `--agent-max-*` flags.
+
 Important contracts:
 
 - `scene_state.json` is the current authoritative editable state; original Stage 3.5/5 JSON remains historical provenance. `outputs/validate_stage35.py` overlays current structure bounds/openings when validating an accepted revision.

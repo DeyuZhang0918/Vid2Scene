@@ -4,6 +4,12 @@ import re
 import numpy as np
 
 
+CATEGORY_GRANULARITY_GUIDANCE = (
+    "Use the most general useful category: chair covers office chair, table covers desk, "
+    "and bag covers backpack."
+)
+
+
 # Room-structure categories are intentionally excluded from the object
 # registry: doors, windows, wall panels, trim, etc. are part of the room shell
 # and will be reconstructed by a dedicated room-structure stage later.  The
@@ -69,8 +75,8 @@ def discover_categories(images, extrinsics, client, num_frames=20):
         "Exclude floor coverings (carpets/rugs), small fixtures (outlets, switches, handles, sticky notes), "
         "and object parts (drawers, chair backs, chair wheels, furniture legs, cabinet doors, door handles). "
         "If only a part is visible, return nothing for that object; if the complete parent object is visible, "
-        "use the parent category instead. Use the most general useful category: chair covers office chair, "
-        "table covers desk, and bag covers backpack. Do not add a more specific subcategory when an existing "
+        f"use the parent category instead. {CATEGORY_GRANULARITY_GUIDANCE} "
+        "Do not add a more specific subcategory when an existing "
         "registry category already covers the object. Do not report colors, materials, attributes, or counts. "
         "Avoid generic labels such as board, furniture, decoration, or fixture; use segmentation-friendly "
         "names such as whiteboard, corkboard, or bulletin board when those objects are visible."

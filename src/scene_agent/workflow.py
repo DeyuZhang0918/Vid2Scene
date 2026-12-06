@@ -9,8 +9,9 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 
 from PIL import Image
@@ -28,6 +29,7 @@ from src.scene_agent.evidence import (
     candidate_structure_frames,
     candidate_views,
     floor_contact_views,
+    original_track,
     write_candidate_evidence,
 )
 from src.scene_agent.placement import (
@@ -40,6 +42,7 @@ from src.scene_agent.placement import (
 from src.scene_agent.removal import removal_evidence, removal_retained_evidence, run_removal_verifier
 from src.scene_agent.revisions import RevisionOperationError, SceneRevisionStore
 from src.scene_agent.state import read_json, referenced_path, safe_id, secondary_contact_candidates, write_json_atomic
+from src.scene_agent.swarm import AgentBudget, AgentBudgetExhausted, BudgetedRunner, HandoffLedger, ROUTES, handoff_prompt
 from src.scene_agent.texturing import TEXTURE_CATEGORIES
 from src.scene_structure_graph import build_scene_structure_graph, scene_structure_for_object
 
@@ -58,8 +61,8 @@ if the new relation and placement are supported by the images."""
 @dataclass
 class SceneAgentConfig:
     workers: int = 3
-    max_rounds: int = 3
-    max_assets_per_round: int = 6
+    max_rounds: int | None = 3
+    max_assets_per_round: int | None = 6
     timeout: int = 1200
     model_timeout: int = 1320
     modeling_effort: str = "max"
@@ -76,6 +79,11 @@ class SceneAgentConfig:
     render_device: str = "auto"
     instances: tuple = ()
     reuse_assessments: str = ""
+    routing: str = "fixed"
+    max_agent_calls: int | None = 0
+    max_metered_tokens: int = 0
+    max_handoffs: int = 48
+    max_handoffs_per_object: int = 4
 
 
 def _absolute(path):
@@ -87,7 +95,8 @@ def _object_brief(scene_dir, state, instance_id, render_manifest=None):
     asset = record.get("asset") or {}
     evidence = record.get("evidence") or {}
     images = evidence.get("images") or {}
-    frame_id = _frame_for_object(scene_dir, record)
+    provenance = original_track(scene_dir, record)
+    frame_id = provenance["optimal_frame"]
     rendered = None
     if render_manifest and frame_id is not None:
         rendered = next((entry for entry in render_manifest.get("frames") or [] if entry["frame_id"] == frame_id), None)
@@ -142,18 +151,35 @@ def _object_brief(scene_dir, state, instance_id, render_manifest=None):
             "mask_overlay": _absolute(referenced_path(scene_dir, images.get("sam3_mask_overlay"))),
             "optimal_frame_id": frame_id,
             "captured_comparison": rendered.get("comparison") if rendered else None,
+            "original_track_id": provenance["original_track_id"],
+            "original_track_metadata": provenance["metadata"],
+            "legacy_frame_id": provenance["legacy_frame"],
         },
     }
 
 
-def _runner(config, effort, timeout=None):
-    return make_runner(
+def _runner(config, effort, timeout=None, *, role):
+    runner = make_runner(
         config.agent_backend, codex_bin=config.codex_bin,
         dsh_bin=config.dsh_bin,
         permission_mode=config.dsh_permission_mode,
         reasoning_effort=effort,
         timeout=timeout or config.timeout,
     )
+    budget = getattr(config, "_budget", None)
+    return BudgetedRunner(runner, budget, role) if budget else runner
+
+
+def _json_client(config, directory, role):
+    client = make_json_client(config.agent_backend, directory, codex_bin=config.codex_bin,
+                              timeout=300, max_retries=2)
+    if budget := getattr(config, "_budget", None):
+        if client.backend == "codex":
+            client.runner = BudgetedRunner(client.runner, budget, role)
+        else:
+            client.before_request = lambda: budget.start(role)
+            client.after_request = budget.finish
+    return client
 
 
 def _chunks(items, count):
@@ -196,12 +222,14 @@ Do not use pixel/PSNR/SSIM guesses. Finish only after re-reading valid JSON.
 """
 
 
-def _validate_assessments(payload, expected):
+def _validate_assessments(payload, expected, *, require_handoff=False):
     if not isinstance(payload, dict) or not isinstance(payload.get("assessments"), list):
         raise ValueError("Critic output has no assessments list")
     by_id = {}
     allowed = set(expected)
     for entry in payload["assessments"]:
+        if not isinstance(entry, dict):
+            raise ValueError("Each Critic assessment must be an object")
         instance_id = entry.get("instance_id")
         if instance_id not in allowed or instance_id in by_id:
             raise ValueError(f"Unknown or duplicate critic id: {instance_id}")
@@ -214,13 +242,19 @@ def _validate_assessments(payload, expected):
         if not entry.get("issues") or not entry.get("evidence"):
             if entry["severity"] >= 2:
                 raise ValueError(f"High-severity criticism needs issues/evidence: {instance_id}")
+        if require_handoff:
+            request = entry.get("handoff")
+            if (not isinstance(request, dict) or not isinstance(request.get("to"), str)
+                    or request["to"] not in ROUTES["critic"]
+                    or not isinstance(request.get("reason"), str) or not request["reason"].strip()):
+                raise ValueError(f"Critic handoff needs a destination and reason: {instance_id}")
         by_id[instance_id] = entry
     if set(by_id) != allowed:
         raise ValueError(f"Critic coverage mismatch: expected {allowed}, got {set(by_id)}")
     return by_id
 
 
-def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config):
+def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config, context=None):
     job_dir.mkdir(parents=True, exist_ok=True)
     objects = []
     for instance_id in instance_ids:
@@ -234,6 +268,8 @@ def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config
         "coordinate_system": state["coordinate_system"],
         "length_unit": state["length_unit"],
         "objects": objects,
+        "base_revision": state["revision"],
+        "task_context": context or {},
     }
     payload_path = job_dir / "critic_input.json"
     write_json_atomic(payload_path, payload)
@@ -245,6 +281,15 @@ def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config
         attempt_dir.mkdir(parents=True, exist_ok=True)
         output_path = attempt_dir / "assessments.json"
         prompt = _critic_prompt(payload_path, output_path, instance_ids)
+        if config.routing == "swarm":
+            prompt += (
+                "\nGive a handoff per object, including stop when settled. "
+                "Use task_context as measured evidence. A blocking physics issue needs review even when "
+                "the asset looks plausible. Choose evidence when a remapped track or inconsistent camera "
+                "comparison needs original-frame confirmation. Choose removal only with positive visual "
+                "evidence of a duplicate or false detection; preserve ambiguous real fragments.\n"
+                + handoff_prompt("critic")
+            )
         if attempt:
             prompt += (
                 "\nThe previous provider stream ended with a refusal/error before JSON was written. "
@@ -252,13 +297,14 @@ def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config
                 "captured comparison for each object, keep observations concise, and write the complete "
                 "required JSON before any long narrative.\n"
             )
-        result = _runner(config, config.critic_effort).run(
+        result = _runner(config, config.critic_effort, role="critic").run(
             attempt_dir, prompt, tag=f"critic_attempt{attempt}",
         )
         attempts.append(result)
         if output_path.is_file():
             try:
-                assessments = _validate_assessments(read_json(output_path), instance_ids)
+                assessments = _validate_assessments(read_json(output_path), instance_ids,
+                                                    require_handoff=config.routing == "swarm")
                 shutil.copy2(output_path, job_dir / "assessments.json")
                 error = None
                 break
@@ -269,7 +315,7 @@ def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config
     direct_errors = {}
     if error is not None:
         assessments, direct_errors = _direct_critic_fallback(
-            scene_dir, state, instance_ids, render_manifest, job_dir, config,
+            scene_dir, state, instance_ids, render_manifest, job_dir, config, context,
         )
         if len(assessments) == len(instance_ids):
             error = None
@@ -282,9 +328,8 @@ def _run_critic(scene_dir, state, instance_ids, render_manifest, job_dir, config
     }
 
 
-def _direct_critic_fallback(scene_dir, state, instance_ids, render_manifest, job_dir, config):
-    client = make_json_client(config.agent_backend, job_dir / "direct_calls",
-                              codex_bin=config.codex_bin, timeout=300, max_retries=2)
+def _direct_critic_fallback(scene_dir, state, instance_ids, render_manifest, job_dir, config, context):
+    client = _json_client(config, job_dir / "direct_calls", "critic_fallback")
     assessments = {}
     errors = {}
     for instance_id in instance_ids:
@@ -304,6 +349,8 @@ def _direct_critic_fallback(scene_dir, state, instance_ids, render_manifest, job
                 brief["evidence"]["captured_comparison"],
                 *(brief.get("asset_views") or [])[:1],
             ]
+        packet = (context or {}).get(instance_id) or {}
+        candidates.extend(view["real"] for view in packet.get("supplemental_views") or [])
         paths = []
         images = []
         for value in candidates:
@@ -344,14 +391,21 @@ recommended_action, confidence (0..1), observation. For severity 0, issues may b
 Do not include evidence paths; the caller records exactly which images were supplied.
 """
         try:
-            payload = client.complete_json(system, user, images=images, max_tokens=2200, task="critic")
+            task = "critic"
+            if config.routing == "swarm":
+                task = "swarm_critic"
+                user += "\n" + handoff_prompt("critic") + "\n" + json.dumps(packet, ensure_ascii=False)
+            payload = client.complete_json(system, user, images=images, max_tokens=2200, task=task)
             entry = payload.get("assessment") or payload
             if isinstance(entry, dict) and isinstance(entry.get("assessments"), list):
                 entry = entry["assessments"][0]
             entry["instance_id"] = instance_id
             entry["evidence"] = paths
-            validated = _validate_assessments({"assessments": [entry]}, [instance_id])
+            validated = _validate_assessments({"assessments": [entry]}, [instance_id],
+                                              require_handoff=config.routing == "swarm")
             assessments.update(validated)
+        except AgentBudgetExhausted:
+            raise
         except Exception as exc:
             errors[instance_id] = repr(exc)
     write_json_atomic(job_dir / "direct_assessments.json", assessments)
@@ -477,6 +531,8 @@ def _merge_assessment(geometric, visual, *, allow_removal=False):
         merged["confidence"] = visual.get("confidence")
     merged["visual_severity"] = visual.get("severity")
     merged["visual_recommended_action"] = visual.get("recommended_action")
+    if "handoff" in visual:
+        merged["handoff"] = visual["handoff"]
     return merged
 
 
@@ -622,10 +678,12 @@ def _run_modeler(scene_dir, state, assessment, run_workspace, render_manifest, c
     write_json_atomic(workspace / "issues.json", assessment)
     _write_run_wrapper(workspace, config.sand3d_root)
     slug = re.sub(r"[^a-z0-9]+", "_", record["category"].lower()).strip("_") or "object"
-    result = _runner(config, config.modeling_effort, config.model_timeout).run(
-        workspace,
-        _modeler_prompt(workspace, record["category"], target, workspace / "issues.json", slug),
-        tag="modeler",
+    prompt = _modeler_prompt(workspace, record["category"], target, workspace / "issues.json", slug)
+    if config.routing == "swarm":
+        prompt += ("\nIf no repair is justified, you may write handoff.json with to and reason. "
+                   "Use handoff_context in issues.json when supplied. " + handoff_prompt("modeler"))
+    result = _runner(config, config.modeling_effort, config.model_timeout, role="modeler").run(
+        workspace, prompt, tag="modeler",
     )
     artifacts = _summarize_agent_artifacts(workspace, slug)
     validation = None
@@ -730,7 +788,7 @@ assets, GLBs or any file other than the requested decision JSON.
 """
 
 
-def _run_placement_task(scene_dir, state, assessment, run_workspace, render_manifest, config):
+def _run_placement_task(scene_dir, state, assessment, run_workspace, render_manifest, config, *, follow=None):
     instance_id = assessment["instance_id"]
     record = state["objects"][instance_id]
     workspace = run_workspace / safe_id(instance_id) / "placement"
@@ -748,6 +806,7 @@ def _run_placement_task(scene_dir, state, assessment, run_workspace, render_mani
         "room": room, "room_sides": {} if room.get("footprint_xy") else (source_report.get("sides") or {}),
         "support_graph": state.get("support_graph"),
         "attached_structures_by_side": attached,
+        "base_revision": state["revision"],
         "coordinate_system": state.get("coordinate_system"),
         "length_unit": state.get("length_unit"),
     }
@@ -763,9 +822,12 @@ def _run_placement_task(scene_dir, state, assessment, run_workspace, render_mani
     payload_path = workspace / "planner_input.json"
     output_path = workspace / "placement_decision.json"
     write_json_atomic(payload_path, payload)
-    dsh = _runner(config, config.critic_effort).run(
-        workspace, _placement_prompt(payload_path, output_path), tag="planner",
-    )
+    prompt = _placement_prompt(payload_path, output_path)
+    if follow:
+        prompt += ("\nUse assessment.handoff_context when supplied. Include a modeler handoff when a resize, "
+                   "axis correction or structure repair needs a new asset. If action is none you may request "
+                   "a different specialist or more evidence. " + handoff_prompt("planner"))
+    dsh = _runner(config, config.critic_effort, role="planner").run(workspace, prompt, tag="planner")
     if not dsh.get("completed"):
         return {"instance_id": instance_id, "status": "failed", "reason": "Placement Planner did not complete", "dsh": dsh}
     decision = read_json(output_path)
@@ -799,6 +861,14 @@ def _run_placement_task(scene_dir, state, assessment, run_workspace, render_mani
         model_operation = placement_operation(scene_dir, state, assessment, {**decision, "action": "resize"}, source_report)
         operations.append(model_operation)
     if model_operation["op"] in {"set_asset_dimensions", "set_asset_axis_permutation", "set_structure_geometry"}:
+        if follow:
+            request = decision.get("handoff")
+            if not isinstance(request, dict) or request.get("to") != "modeler":
+                return {"instance_id": instance_id, "status": "skipped", "reason": "Asset repair needs a Modeler handoff",
+                        "planner_decision": decision, "dsh": dsh}
+            if follow("planner", request) != "modeler":
+                return {"instance_id": instance_id, "status": "skipped", "reason": "Modeler handoff was denied",
+                        "dsh": dsh}
         model_assessment = copy.deepcopy(assessment)
         model_assessment["planner_decision"] = decision
         model_assessment["recommended_action"] = "rebuild_asset"
@@ -996,8 +1066,7 @@ not automatic proof for either side. Reject insufficient evidence or merely diff
 Return JSON with decision (accept|reject), overall (better|worse|unchanged), shape_improved,
 material_improved, placement_improved, structure_ok (booleans), observation, remaining_issues.
 """
-    client = make_json_client(config.agent_backend, job_dir / "direct_calls",
-                              codex_bin=config.codex_bin, timeout=300, max_retries=2)
+    client = _json_client(config, job_dir / "direct_calls", "verifier_fallback")
     verdict = client.complete_json(system, user, images=images, max_tokens=2000, task="verifier")
     verdict["instance_id"] = instance_id
     verdict["evidence"] = paths
@@ -1005,7 +1074,7 @@ material_improved, placement_improved, structure_ok (booleans), observation, rem
 
 
 def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
-                  candidate_manifest, model_result, validation, job_dir, config):
+                  candidate_manifest, model_result, validation, job_dir, config, *, extra_evidence=None):
     job_dir.mkdir(parents=True, exist_ok=True)
     room_repair = model_result.get("room_repair")
     floor_repair = next((operation for operation in model_result.get("operations") or []
@@ -1039,6 +1108,9 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
         return instance_id in {issue.get("instance_id"), issue.get("other_instance_id")}
     payload = {
         **brief,
+        "base_revision": parent_state["revision"],
+        "candidate_revision": state["revision"],
+        "handoff_evidence": extra_evidence,
         "added_object": added_object,
         "multiview_evidence": write_candidate_evidence(
             scene_dir, state, instance_id, job_dir / "multiview",
@@ -1097,6 +1169,9 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
     output_path = job_dir / "verdict.json"
     write_json_atomic(payload_path, payload)
     prompt = _verifier_prompt(payload_path, output_path, instance_id, room_repair=bool(room_repair))
+    if config.routing == "swarm":
+        prompt += ("\nIf another original view can resolve uncertainty, request evidence and return a reject "
+                   "verdict for now. Inspect handoff_evidence if supplied. " + handoff_prompt("verifier"))
     if added_object:
         prompt += (
             "\nThis is an add_object revision: the before scene intentionally lacks this object. "
@@ -1104,7 +1179,7 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
             "and has plausible appearance, placement and attachment. Do not treat the missing "
             "before asset as an error or the mere presence of a new mesh as sufficient proof.\n"
         )
-    result = _runner(config, config.verifier_effort).run(
+    result = _runner(config, config.verifier_effort, role="verifier").run(
         job_dir, prompt, tag="verifier",
     )
     verdict = read_json(output_path, {}) or {}
@@ -1118,6 +1193,8 @@ def _run_verifier(scene_dir, state, parent_state, instance_id, parent_manifest,
             verdict = _direct_verifier_fallback(payload, job_dir, config)
             direct_used = True
             write_json_atomic(job_dir / "direct_verdict.json", verdict)
+        except AgentBudgetExhausted:
+            raise
         except Exception as error:
             verdict["direct_fallback_error"] = repr(error)
     def evidence_paths(value):
@@ -1196,7 +1273,7 @@ def _execute_assessment(scene_dir, state, assessment, run_workspace, render_mani
 class SceneAgentCoordinator:
     def __init__(self, scene_dir, config, run_id=None):
         self.scene_dir = Path(scene_dir).resolve()
-        self.config = config
+        self.config = copy.copy(config)
         self.store = SceneRevisionStore(scene_dir)
         self.store.initialize()
         self.run_id = run_id or datetime.now().strftime("agent_%Y%m%d_%H%M%S")
@@ -1205,10 +1282,19 @@ class SceneAgentCoordinator:
         self.workspace = self.store.root / "_workspaces" / self.run_id
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.report_path = self.run_dir / "run_report.json"
+        if config.routing == "swarm" and self.report_path.exists():
+            raise ValueError("Swarm runs must use a fresh run id")
+        if config.routing == "swarm" and config.max_agent_calls == 0:
+            self.config.max_agent_calls = 100
+        self.budget = AgentBudget(self.run_dir / "agent_budget.json", self.config.max_agent_calls,
+                                  config.max_metered_tokens)
+        self.config._budget = self.budget
+        self.handoffs = HandoffLedger(self.run_dir / "handoffs.json", config.max_handoffs,
+                                      config.max_handoffs_per_object) if config.routing == "swarm" else None
         self.report = {
             "run_id": self.run_id,
             "scene_dir": str(self.scene_dir),
-            "config": dict(config.__dict__),
+            "config": asdict(self.config),
             "initial_revision": self.store.current()["revision"],
             "rounds": [],
             "status": "running",
@@ -1217,6 +1303,7 @@ class SceneAgentCoordinator:
 
     def save(self):
         self.report["current_revision"] = self.store.current()["revision"]
+        self.report["agent_budget"] = self.budget.snapshot()
         write_json_atomic(self.report_path, self.report)
 
     def _ensure_baseline_render(self, state, instance_ids):
@@ -1228,8 +1315,110 @@ class SceneAgentCoordinator:
     def _render_state(self, revision, output_dir, instance_ids, extra_frames=()):
         return _render_revision(self.store, revision, output_dir, instance_ids, self.config, extra_frames)
 
+    def _case(self, state, instance_id, round_index, *, candidate_revision=None):
+        track = original_track(self.scene_dir, state["objects"][instance_id])
+        return {
+            "round": round_index, "base_revision": state["revision"], "candidate_revision": candidate_revision,
+            "instance_id": instance_id, "original_track_id": track["original_track_id"],
+            "optimal_frame": track["optimal_frame"], "legacy_frame": track["legacy_frame"],
+            "track_metadata": track["metadata"], "track_ids": track["track_ids"],
+        }
+
+    def _additional_evidence(self, state, case, exclude=(), *, nearby=False):
+        record = state["objects"][case["instance_id"]]
+        track = original_track(self.scene_dir, record)
+        frames = sorted(track["supplemental"])
+        if record["kind"] == "structure":
+            frames.extend(item["frame_id"] for item in candidate_structure_frames(self.scene_dir, state, case["instance_id"]))
+        if nearby and track["optimal_frame"] is not None:
+            frames.extend(track["optimal_frame"] + offset for offset in (-2, 2, -3, 3, -4, 4))
+        views = []
+        for frame in dict.fromkeys(frames):
+            real = self.scene_dir / "color" / f"{frame}.jpg"
+            if frame not in exclude and real.is_file():
+                overlay = track["supplemental"].get(frame)
+                views.append({"frame_id": frame, "real": str(real), "mask_overlay": overlay,
+                              "source": "original_track" if overlay else "nearby_or_projected_unmasked"})
+        return {**case, "supplemental_views": views[:4]}
+
+    def _execute_swarm(self, state, assessment, workspace, manifest, round_index):
+        instance_id = assessment["instance_id"]
+        record = state["objects"][instance_id]
+        case = self._case(state, instance_id, round_index)
+        context = dict(case)
+        geometric = assessment.get("measured_diagnostics")
+        action = assessment.get("recommended_action")
+        current = dict(assessment)
+        role, request = "critic", current.get("handoff")
+        history = []
+        case_dir = workspace / safe_id(instance_id) / "handoffs"
+
+        def follow(sender, proposal, denied=None):
+            packet = {**case, "frame_ids": [v["frame_id"] for v in context.get("supplemental_views", [])]}
+            next_role = self.handoffs.record(packet, sender, proposal, denied=denied)
+            if next_role:
+                history.append({"from": sender, "to": next_role, "reason": proposal["reason"]})
+            return next_role
+
+        result = {"instance_id": instance_id, "status": "skipped"}
+        while request:
+            requested = request.get("to") if isinstance(request, dict) else None
+            denial = None
+            if requested == "removal" and (record["kind"] != "furniture" or action != "segmentation_review"):
+                denial = "removal_requires_furniture_segmentation_review"
+            elif requested == "modeler" and not (record.get("asset") or {}).get("program"):
+                denial = "asset_is_not_editable"
+            elif requested == "evidence" and "supplemental_views" in context:
+                denial = "original_track_already_checked"
+            destination = follow(role, request, denial)
+            if destination in {None, "stop"}:
+                break
+            task_dir = case_dir / f"{len(history):02d}_{destination}"
+            context["history"] = list(history)
+            current["handoff_context"] = dict(context)
+            write_json_atomic(task_dir / "case.json", current["handoff_context"])
+            if destination == "removal":
+                result = _execute_assessment(self.scene_dir, state, current, task_dir, manifest, self.config)
+                break
+            if destination in {"evidence", "critic"}:
+                if destination == "evidence":
+                    context.update(self._additional_evidence(state, case, exclude=(case["optimal_frame"],)))
+                    write_json_atomic(task_dir / "evidence.json", context)
+                job = _run_critic(self.scene_dir, state, [instance_id], manifest, task_dir / "critic",
+                                  self.config, {instance_id: {**context, "measured_diagnostics": geometric}})
+                next_assessment = job["assessments"].get(instance_id)
+                if not next_assessment:
+                    result = {**result, "status": "failed", "reason": job["error"]}
+                    break
+                current = (_merge_assessment(geometric, next_assessment, allow_removal=record["kind"] == "furniture")
+                           if geometric else next_assessment)
+                action = current["recommended_action"]
+                role, request = "critic", current.get("handoff")
+                continue
+            if destination == "planner":
+                result = _run_placement_task(self.scene_dir, state, current, task_dir, manifest, self.config,
+                                             follow=follow)
+                role = "planner"
+                followup = (result.get("planner_decision") or {}).get("handoff")
+                request = followup if not result.get("workspace") and (
+                    (result.get("planner_decision") or {}).get("action") == "none"
+                ) else None
+            else:
+                result = _run_modeler(self.scene_dir, state, current, task_dir, manifest, self.config)
+                role, request = "modeler", None
+            if result.get("status") in {"asset_ready", "operation_ready"}:
+                break
+            if result.get("workspace"):
+                role, request = "modeler", read_json(Path(result["workspace"]) / "handoff.json")
+        return {**result, "handoff_context": context, "handoff_history": history}
+
     def criticize(self, state, instance_ids, round_dir):
         manifest = self._ensure_baseline_render(state, instance_ids)
+        validation_path = self.store.revision_path(state["revision"]) / "validation.json"
+        validation = read_json(validation_path)
+        if not has_current_physics(validation):
+            validation = validate_revision(self.scene_dir, state["revision"], mask_iou=False)
+        assessments = _geometry_assessments(self.scene_dir, state, validation)
         jobs = []
         groups = [instance_ids[index:index + 3] for index in range(0, len(instance_ids), 3)]
         with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
@@ -1237,25 +1426,25 @@ class SceneAgentCoordinator:
                 pool.submit(
                     _run_critic, self.scene_dir, state, group, manifest,
                     round_dir / "critics" / f"group_{index}", self.config,
+                    {k: {"measured_diagnostics": assessments[k]} for k in group if k in assessments}
+                    if self.handoffs else None,
                 )
                 for index, group in enumerate(groups)
             ]
             for future in as_completed(futures):
                 jobs.append(future.result())
-        validation_path = self.store.revision_path(state["revision"]) / "validation.json"
-        validation = read_json(validation_path)
-        if not has_current_physics(validation):
-            validation = validate_revision(self.scene_dir, state["revision"], mask_iou=False)
-        assessments = _geometry_assessments(self.scene_dir, state, validation)
         for job in jobs:
             for instance_id, assessment in job["assessments"].items():
                 if instance_id not in assessments:
                     assessments[instance_id] = assessment
                     continue
+                geometric = assessments[instance_id]
                 assessments[instance_id] = _merge_assessment(
-                    assessments[instance_id], assessment,
+                    geometric, assessment,
                     allow_removal=state["objects"][instance_id]["kind"] == "furniture",
                 )
+                if self.handoffs:
+                    assessments[instance_id]["measured_diagnostics"] = geometric
         assessments = {
             instance_id: assessment for instance_id, assessment in assessments.items()
             if instance_id in set(instance_ids)
@@ -1265,7 +1454,15 @@ class SceneAgentCoordinator:
     def optimize(self):
         selected_filter = set(self.config.instances)
         cooldown = self.report.setdefault("cooldown_until", {})
-        for round_index in range(self.config.max_rounds):
+        rounds = count() if self.config.max_rounds is None else range(self.config.max_rounds)
+        for round_index in rounds:
+            if reason := self.budget.snapshot()["exhausted"]:
+                self.report["stop_reason"] = reason
+                break
+            if (self.handoffs and self.handoffs.max_total
+                    and self.handoffs.counts.total() >= self.handoffs.max_total):
+                self.report["stop_reason"] = "run_handoff_limit"
+                break
             state = self.store.current()
             instance_ids = [
                 instance_id for instance_id, record in state["objects"].items()
@@ -1308,7 +1505,12 @@ class SceneAgentCoordinator:
                         geometric, visual, allow_removal=state["objects"][instance_id]["kind"] == "furniture",
                     )
             else:
-                assessments, critic_jobs, parent_manifest = self.criticize(state, instance_ids, round_dir)
+                try:
+                    assessments, critic_jobs, parent_manifest = self.criticize(state, instance_ids, round_dir)
+                except AgentBudgetExhausted:
+                    self.report["stop_reason"] = self.budget.snapshot()["exhausted"]
+                    round_report["stop"] = "Agent budget reached during diagnosis"
+                    break
             structure_graph = state.get("scene_structure_graph") or build_scene_structure_graph(state)
             for instance_id, assessment in assessments.items():
                 assessment["scene_structure"] = scene_structure_for_object(structure_graph, instance_id)
@@ -1331,6 +1533,14 @@ class SceneAgentCoordinator:
                     })
                 )
             }
+            if self.handoffs:
+                actionable = {
+                    instance_id for instance_id, value in assessments.items()
+                    if isinstance(request := value.get("handoff"), dict)
+                    and (request.get("to") == "evidence" or (
+                        instance_id in actionable and request.get("to") in {"planner", "modeler", "removal"}
+                    ))
+                }
             deferred = sorted(
                 instance_id for instance_id in actionable if int(cooldown.get(instance_id, -1)) >= round_index
             )
@@ -1343,7 +1553,7 @@ class SceneAgentCoordinator:
             round_report["selected"] = [value["instance_id"] for value in candidates]
             round_report["priority_order"] = [_priority_summary(value) for value in prioritized]
             round_report["deferred_by_budget"] = [
-                value["instance_id"] for value in prioritized[self.config.max_assets_per_round:]
+                value["instance_id"] for value in prioritized[len(candidates):]
             ]
             round_report["cooldown_deferred"] = deferred
             self.save()
@@ -1353,13 +1563,13 @@ class SceneAgentCoordinator:
                 break
             model_results = []
             with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
-                futures = {
-                    pool.submit(
-                        _execute_assessment, self.scene_dir, state, assessment,
-                        self.workspace / f"round_{round_index:02d}", parent_manifest, self.config,
-                    ): assessment["instance_id"]
-                    for assessment in candidates
-                }
+                workspace = self.workspace / f"round_{round_index:02d}"
+                if self.handoffs:
+                    futures = {pool.submit(self._execute_swarm, state, value, workspace, parent_manifest,
+                                           round_index): value["instance_id"] for value in candidates}
+                else:
+                    futures = {pool.submit(_execute_assessment, self.scene_dir, state, value, workspace,
+                                           parent_manifest, self.config): value["instance_id"] for value in candidates}
                 for future in as_completed(futures):
                     try:
                         model_results.append(future.result())
@@ -1424,6 +1634,7 @@ class SceneAgentCoordinator:
                 self.save()
                 continue
         self.report["status"] = "finished"
+        self.report.setdefault("stop_reason", self.budget.snapshot()["exhausted"] or "completed")
         self.report["final_revision"] = self.store.current()["revision"]
         self.save()
         return self.report
@@ -1475,7 +1686,7 @@ class SceneAgentCoordinator:
         )
         return accepted_objects or accepted_revision
 
-    def _review_removal(self, parent, candidate, operation, parent_manifest, attempt_dir):
+    def _review_removal(self, parent, candidate, operation, parent_manifest, attempt_dir, round_index):
         instance_id = operation["instance_id"]
         review = read_json(self.scene_dir / "instance_review" / "review_report.json", {}) or {}
         removed = parent["objects"][instance_id]
@@ -1488,10 +1699,44 @@ class SceneAgentCoordinator:
         if any(_frame_entry(base, frame) is None for frame in frames):
             base = self._render_state(parent["revision"], attempt_dir / "before_render", [], frames)
         after = self._render_state(candidate["revision"], attempt_dir / "after_render", [], frames)
-        return run_removal_verifier(
-            instance_id, evidence, retained, base, after,
-            attempt_dir / "removal_verifier", _runner(self.config, self.config.verifier_effort),
-        )
+        directory = attempt_dir / "removal_verifier"
+        runner = _runner(self.config, self.config.verifier_effort, role="removal_verifier")
+        packet = self._case(parent, instance_id, round_index, candidate_revision=candidate["revision"]) if self.handoffs else None
+        verdict = run_removal_verifier(instance_id, evidence, retained, base, after, directory, runner,
+                                       more_evidence=packet)
+        extra = self._verifier_handoff(parent, packet, verdict, exclude=frames)
+        if extra:
+            checked = run_removal_verifier(instance_id, evidence, retained, base, after, directory / "recheck",
+                                           runner, more_evidence=extra)
+            return {**checked, "initial_verdict": verdict}
+        return verdict
+
+    def _verifier_handoff(self, state, packet, verdict, exclude):
+        if packet is None or verdict.get("accepted") or not isinstance(verdict.get("verdict"), dict):
+            return None
+        request = verdict["verdict"].get("handoff")
+        if not request:
+            return None
+        extra = self._additional_evidence(state, packet, exclude, nearby=True)
+        denial = "no_additional_evidence" if not extra["supplemental_views"] else None
+        if self.handoffs.record(extra, "verifier", request, denied=denial) == "evidence":
+            return extra
+        return None
+
+    def _verify_object(self, candidate, parent, instance_id, base_manifest, candidate_manifest,
+                       model_result, validation, directory, round_index):
+        verdict = _run_verifier(self.scene_dir, candidate, parent, instance_id, base_manifest,
+                                candidate_manifest, model_result, validation, directory, self.config)
+        if self.config.routing != "swarm" or instance_id not in parent["objects"]:
+            return verdict
+        packet = self._case(parent, instance_id, round_index, candidate_revision=candidate["revision"])
+        extra = self._verifier_handoff(parent, packet, verdict, exclude=(packet["optimal_frame"],))
+        if extra:
+            checked = _run_verifier(self.scene_dir, candidate, parent, instance_id, base_manifest,
+                                    candidate_manifest, model_result, validation, directory / "recheck",
+                                    self.config, extra_evidence=extra)
+            return {**checked, "initial_verdict": verdict}
+        return verdict
 
     def _verify_operations(self, state, operations, model_results, parent_manifest, round_dir, round_report,
                            *, room_operation=None, removal_operation=None):
@@ -1569,7 +1814,8 @@ class SceneAgentCoordinator:
                 continue
             if removal_operation:
                 try:
-                    verdict = self._review_removal(state, candidate, removal_operation, parent_manifest, attempt_dir)
+                    verdict = self._review_removal(state, candidate, removal_operation, parent_manifest,
+                                                   attempt_dir, round_report["round"])
                 except Exception as error:
                     verdict = {"instance_id": removal_operation["instance_id"], "accepted": False, "error": repr(error)}
                 round_report.setdefault("candidate_attempts", []).append({
@@ -1629,14 +1875,14 @@ class SceneAgentCoordinator:
             with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
                 futures = {
                     pool.submit(
-                        _run_verifier, self.scene_dir, candidate, state, instance_id,
+                        self._verify_object, candidate, state, instance_id,
                         base_manifest, candidate_manifest,
                         {"room_repair": room_repair} if room_operation else by_id.get(instance_id, {
                             "instance_id": instance_id, "artifacts": {}, "dsh": {},
                             "placement_changed": instance_id in placement_ids,
                         }),
                         validation,
-                        attempt_dir / "verifiers" / safe_id(instance_id), self.config,
+                        attempt_dir / "verifiers" / safe_id(instance_id), round_report.get("round", 0),
                     ): instance_id
                     for instance_id in changed
                 }

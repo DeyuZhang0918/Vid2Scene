@@ -2,13 +2,48 @@
 
 import itertools
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from src.room_structure_generation import room_wall_specs
-from src.scene_agent.state import safe_id
+from src.scene_agent.state import read_json, referenced_path, safe_id
+
+
+def original_track(scene_dir, record, review=None):
+    """Trace an exported object through review renumbering to its captured frames."""
+    scene_dir = Path(scene_dir)
+    instance_id = record["instance_id"]
+    if review is None:
+        review = read_json(scene_dir / "instance_review" / "review_report.json", {}) or {}
+    mapping = (review.get("kept_id_mapping") or {}).get(record["kind"]) or {}
+    source_id = next((old for old, new in mapping.items() if new == instance_id), instance_id)
+    legacy = referenced_path(scene_dir, (record.get("evidence") or {}).get("review_metadata"))
+    source_dir = scene_dir / "instance_review" / "evidence" / safe_id(source_id)
+    metadata_path = source_dir / "metadata.json"
+    if not metadata_path.is_file() and source_id == instance_id and legacy and legacy.is_file():
+        metadata_path = legacy
+    metadata = read_json(metadata_path, {}) or {}
+    if metadata.get("instance_id", source_id) != source_id:
+        metadata = {}
+    frame = metadata.get("optimal_frame_id")
+    if frame is None and record["kind"] == "structure":
+        frame = (record.get("structure") or {}).get("best_frame_id")
+    frame = int(frame) if frame is not None else None
+    clippings = {}
+    if metadata:
+        for path in metadata_path.parent.glob("supplemental_frame_*.jpg"):
+            if match := re.fullmatch(r"supplemental_frame_(\d+)", path.stem):
+                clippings[int(match[1])] = str(path.resolve())
+    legacy_frame = (read_json(legacy, {}) or {}).get("optimal_frame_id") if legacy else None
+    return {
+        "original_track_id": source_id, "track_ids": metadata.get("source_track_ids") or [],
+        "optimal_frame": frame, "legacy_frame": legacy_frame,
+        "metadata": str(metadata_path.resolve()) if metadata else None,
+        "supplemental": dict(sorted(clippings.items())),
+    }
 
 
 def floor_contact_views(scene_dir, record, gap, limit=4):

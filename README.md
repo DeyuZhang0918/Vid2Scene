@@ -193,6 +193,29 @@ optimizer can finish early when no actionable candidates are available outside
 cooldown. Check `agent_optimization/<run_id>/run_report.json` for the rounds
 executed, the accepted revisions, and the final revision.
 
+To let Agents decide who acts next, select `--routing swarm` for an existing
+scene. For example, run a bounded optimization from your chosen metric export:
+
+```bash
+python outputs/run_scene_agents.py outputs/<scene> --routing swarm \
+  --agent-backend codex --max-rounds 10 --max-agent-calls 110 \
+  --max-handoffs 60 --max-handoffs-per-object 4 --max-metered-tokens 5000000
+```
+
+Critics can request original track evidence or hand work to another role.
+Planners can request a rebuild, and independent Verifiers can ask for more
+evidence before issuing their final verdict. Handoffs carry the original
+track, cited frames, and base revision. The Python coordinator still enforces
+validation and commits accepted revisions serially.
+
+`agent_budget.json` records model job starts, including retries, and reported
+usage. The token threshold stops new jobs based on reported uncached input
+plus output. Jobs already running may bring the final total above that
+threshold. `handoffs.json` records followed and denied requests. The batch
+runner exposes the same settings as `--agent-routing`, `--agent-max-calls`,
+`--agent-max-handoffs`, `--agent-max-handoffs-per-object` and
+`--agent-max-metered-tokens`.
+
 The offline room-layout tool uses the cached SAM3 room masks, room geometry and
 materials from an existing export. It fits a single wall step with multi-view
 evidence, retains a rectangle when the evidence is insufficient, and generates a

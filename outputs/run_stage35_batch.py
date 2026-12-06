@@ -212,8 +212,8 @@ def process_scene(name, args):
             "--wall_material", "./materials/Wallpaper001A_2K-PNG",
             "--default_room_height", "2.8",
             "--replacement_workers", "3",
-            "--replacement_timeout", "1200",
-            "--replacement_model_timeout", "1320",
+            "--replacement_timeout", str(args.external_run_window or 1200),
+            "--replacement_model_timeout", str(args.external_run_window or 1320),
             "--replacement_max_attempts", "3",
             "--dsh_reasoning_effort", "max",
             "--dsh_review_reasoning_effort", "high",
@@ -247,9 +247,17 @@ def process_scene(name, args):
             "--workers", str(args.agent_workers),
             "--max-rounds", str(args.agent_rounds),
             "--max-assets-per-round", str(args.agent_max_assets),
-            "--model-timeout", "1320",
+            "--routing", args.agent_routing,
+            "--max-metered-tokens", str(args.agent_max_metered_tokens),
+            "--max-handoffs", str(args.agent_max_handoffs),
+            "--max-handoffs-per-object", str(args.agent_max_handoffs_per_object),
+            "--model-timeout", str(args.external_run_window or 1320),
             "--agent_backend", args.agent_backend, "--codex_bin", args.codex_bin,
         ]
+        if args.agent_max_calls is not None:
+            agent_command.extend(["--max-agent-calls", str(args.agent_max_calls)])
+        if args.external_run_window:
+            agent_command.extend(["--no-work-caps", "--timeout", str(args.external_run_window)])
         agent_started = time.time()
         agent_code = run_logged(
             agent_command, scene_dir / "agent_optimization.log",
@@ -384,13 +392,26 @@ def main():
     parser.add_argument("--agent-rounds", type=int, default=3)
     parser.add_argument("--agent-max-assets", type=int, default=6)
     parser.add_argument("--agent-workers", type=int, default=3)
+    parser.add_argument("--agent-routing", choices=("fixed", "swarm"), default="fixed")
+    parser.add_argument("--agent-max-calls", type=int, default=None)
+    parser.add_argument("--agent-max-metered-tokens", type=int, default=0)
+    parser.add_argument("--agent-max-handoffs", type=int, default=60)
+    parser.add_argument("--agent-max-handoffs-per-object", type=int, default=4)
+    parser.add_argument("--external-run-window", type=int, default=0, metavar="SECONDS",
+                        help="When a parent watchdog limits this batch, disable Agent work caps "
+                             "and allow individual modeling jobs the full window")
     parser.add_argument("--agent_backend", "--agent-backend", choices=["deepseek", "codex"], default="deepseek")
     parser.add_argument("--codex_bin", "--codex-bin", default="codex")
     args = parser.parse_args()
+    if args.external_run_window < 0 or (args.external_run_window and not args.agent_optimize):
+        parser.error("--external-run-window requires --agent-optimize and positive seconds")
     if args.scale_candidates < 1:
         parser.error("--scale-candidates must be positive")
     if args.agent_rounds < 0 or args.agent_max_assets < 1 or args.agent_workers < 1:
         parser.error("Agent rounds must be nonnegative; asset/worker counts must be positive")
+    if ((args.agent_max_calls is not None and args.agent_max_calls < 1) or args.agent_max_metered_tokens < 0
+            or args.agent_max_handoffs < 1 or args.agent_max_handoffs_per_object < 1):
+        parser.error("Agent call/handoff limits must be positive and metered tokens nonnegative")
     names = list(SCENES) if args.scene == "all" else [args.scene]
     output_root = Path(args.output_root)
     output_root.mkdir(parents=True, exist_ok=True)

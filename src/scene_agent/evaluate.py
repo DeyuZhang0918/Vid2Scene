@@ -11,11 +11,15 @@ from src.replacement.sand3d_asset import GLB_TO_ZUP, merge_parts
 from src.physical_contacts import assess_secondary_contacts
 from src.room_layout import _outside_distance
 from src.room_structure_generation import room_wall_specs
+from src.scene_agent.evidence import original_track
 from src.scene_agent.placement import FLOOR_RELATIONSHIPS, FLOOR_SUPPORT_TOLERANCE_M
 from src.scene_agent.revisions import SceneRevisionStore, _load_parts, _object_info
 from src.scene_agent.state import file_sha256, read_json, referenced_path, secondary_contact_candidates
 from src.support_surfaces import bottom_footprint, extract_surfaces, polygon_overlap_area
 from src.scene_agent.physics import PHYSICS_SCHEMA_VERSION, analyze_scene_physics, compare_physics, physics_regressions
+
+
+FRAME_PROVENANCE_VERSION = 1
 
 
 def _error(errors, code, instance_id, detail):
@@ -39,14 +43,7 @@ def _actual_nodes(glb_path):
 
 
 def _frame_for_object(scene_dir, record):
-    metadata_path = referenced_path(scene_dir, (record.get("evidence") or {}).get("review_metadata"))
-    metadata = read_json(metadata_path, {}) if metadata_path else {}
-    if metadata.get("optimal_frame_id") is not None:
-        return int(metadata["optimal_frame_id"])
-    structure = record.get("structure") or {}
-    if structure.get("best_frame_id") is not None:
-        return int(structure["best_frame_id"])
-    return None
+    return original_track(scene_dir, record)["optimal_frame"]
 
 
 def selected_evidence_frames(scene_dir, state, instance_ids=None, limit=6):
@@ -439,6 +436,7 @@ def evaluate_state(scene_dir, state, glb_path, device="cuda", mask_iou=True):
         "errors": errors,
         "warnings": warnings,
         "object_mask_iou": object_iou,
+        "frame_provenance_version": FRAME_PROVENANCE_VERSION,
         "room_camera_containment": room_camera,
         "physics": physics,
         "scene_structure_graph": structure_report,
@@ -469,7 +467,8 @@ def validate_revision(scene_dir, revision, device="cuda", mask_iou=True):
         parent_report = read_json(parent_path)
         if (
             not has_current_physics(parent_report)
-            or (mask_iou and not parent_report.get("object_mask_iou"))
+            or (mask_iou and (not parent_report.get("object_mask_iou")
+                             or parent_report.get("frame_provenance_version") != FRAME_PROVENANCE_VERSION))
         ):
             parent_report = validate_revision(
                 store.scene_dir, parent_revision, device=device, mask_iou=mask_iou,

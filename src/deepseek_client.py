@@ -20,6 +20,8 @@ class DeepSeekClient:
         self.model = model
         self.timeout = timeout
         self.max_retries = max_retries
+        self.before_request = None
+        self.after_request = None
         if not self.api_key or self.api_key == "sk-your-key-here":
             raise RuntimeError("DEEPSEEK_API_KEY is missing or still a placeholder in .env")
         self.session = requests.Session()
@@ -60,6 +62,9 @@ class DeepSeekClient:
         }
         last_error = None
         for attempt in range(self.max_retries):
+            usage = None
+            if self.before_request:
+                self.before_request()
             try:
                 response = self.session.post(
                     f"{self.base_url}/chat/completions",
@@ -70,6 +75,12 @@ class DeepSeekClient:
                     raise requests.HTTPError(f"HTTP {response.status_code}: {response.text[:500]}")
                 response.raise_for_status()
                 result = response.json()
+                raw_usage = result.get("usage") or {}
+                usage = {
+                    "inputTokens": raw_usage.get("prompt_tokens"),
+                    "outputTokens": raw_usage.get("completion_tokens"),
+                    "cacheReadTokens": raw_usage.get("prompt_cache_hit_tokens"),
+                }
                 text = result["choices"][0]["message"]["content"]
                 return json.loads(text)
             except (requests.RequestException, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
@@ -78,4 +89,7 @@ class DeepSeekClient:
                     break
                 if attempt + 1 < self.max_retries:
                     time.sleep(2 ** attempt)
+            finally:
+                if self.after_request:
+                    self.after_request(usage)
         raise RuntimeError(f"DeepSeek JSON request failed: {last_error}")

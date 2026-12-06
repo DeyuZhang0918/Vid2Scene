@@ -22,6 +22,16 @@ def main():
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--max-rounds", type=int, default=3)
     parser.add_argument("--max-assets-per-round", type=int, default=6)
+    parser.add_argument("--routing", choices=("fixed", "swarm"), default="fixed")
+    parser.add_argument("--max-agent-calls", type=int, default=None,
+                        help="Hard cap on model job starts including retry attempts (swarm default: 100)")
+    parser.add_argument("--max-metered-tokens", type=int, default=0,
+                        help="Stop issuing jobs at this reported uncached-input plus output count; 0 disables")
+    parser.add_argument("--max-handoffs", type=int, default=60)
+    parser.add_argument("--max-handoffs-per-object", type=int, default=4,
+                        help="Maximum Agent handoffs per object in one round")
+    parser.add_argument("--no-work-caps", action="store_true",
+                        help="Disable round, per-round asset, model call, token and handoff caps; use an external wall-time limit")
     parser.add_argument("--timeout", type=int, default=1200)
     parser.add_argument("--model-timeout", type=int, default=1320)
     parser.add_argument("--modeling-effort", choices=["off", "low", "high", "max"], default="max")
@@ -38,10 +48,16 @@ def main():
     args = parser.parse_args()
     if args.workers < 1 or args.max_rounds < 0 or args.max_assets_per_round < 1:
         parser.error("Workers/max-assets must be positive and max-rounds nonnegative")
+    if (args.max_agent_calls is not None and args.max_agent_calls < 1) or args.max_metered_tokens < 0:
+        parser.error("Agent calls must be positive and metered tokens nonnegative")
+    if args.max_handoffs < 1 or args.max_handoffs_per_object < 1:
+        parser.error("Handoff limits must be positive")
+    if args.routing == "swarm" and args.reuse_assessments:
+        parser.error("Swarm routing needs current handoff decisions and cannot reuse fixed assessments")
     config = SceneAgentConfig(
         workers=args.workers,
-        max_rounds=args.max_rounds,
-        max_assets_per_round=args.max_assets_per_round,
+        max_rounds=None if args.no_work_caps else args.max_rounds,
+        max_assets_per_round=None if args.no_work_caps else args.max_assets_per_round,
         timeout=args.timeout,
         model_timeout=args.model_timeout,
         modeling_effort=args.modeling_effort,
@@ -55,6 +71,11 @@ def main():
         render_samples=args.render_samples,
         instances=tuple(args.instances.split(",")) if args.instances else (),
         reuse_assessments=args.reuse_assessments or "",
+        routing=args.routing,
+        max_agent_calls=None if args.no_work_caps else (args.max_agent_calls or 0),
+        max_metered_tokens=0 if args.no_work_caps else args.max_metered_tokens,
+        max_handoffs=0 if args.no_work_caps else args.max_handoffs,
+        max_handoffs_per_object=0 if args.no_work_caps else args.max_handoffs_per_object,
     )
     coordinator = SceneAgentCoordinator(args.scene_dir, config, run_id=args.run_id)
     state = coordinator.store.current()
@@ -87,6 +108,8 @@ def main():
         "initial_revision": coordinator.report["initial_revision"],
         "current_revision": coordinator.store.current()["revision"],
         "status": coordinator.report["status"],
+        "stop_reason": coordinator.report.get("stop_reason"),
+        "agent_budget": coordinator.budget.snapshot(),
         "rounds": [
             {key: value for key, value in round_report.items() if key in {"round", "base_revision", "selected", "accepted_revision", "stop"}}
             for round_report in coordinator.report.get("rounds") or []

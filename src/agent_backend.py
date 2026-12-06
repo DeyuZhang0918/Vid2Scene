@@ -55,7 +55,9 @@ SCHEMAS = {
         )),
     ),
     "instance_review": _object(
-        instance_id=_STRING, category=_STRING, decision=_enum("accept", "reject", "uncertain"),
+        instance_id=_STRING, category=_STRING,
+        finding=_enum("object", "category_mismatch", "uncertain", "false_detection", "object_fragment"),
+        observed_category=_NULLABLE_STRING, retained_instance_id=_NULLABLE_STRING,
         observation=_STRING, reason=_STRING, confidence=_NUM, evidence=_array(_STRING),
     ),
     "critic": _object(
@@ -74,6 +76,9 @@ SCHEMAS = {
         surface=_STRING, variant={"type": "integer"}, reason=_STRING,
     ))),
 }
+SCHEMAS["swarm_critic"] = _object(**SCHEMAS["critic"]["properties"],
+                                handoff=_object(to=_enum("evidence", "planner", "modeler", "removal", "stop"),
+                                                reason=_STRING))
 
 
 def _event_summary(events_path, job_dir, evidence_manifest):

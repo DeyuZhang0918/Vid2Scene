@@ -7,11 +7,41 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from src.object_discovery import CATEGORY_GRANULARITY_GUIDANCE
 from src.replacement.front_view import prepare_reference
 from src.replacement.instance_replacer import _safe_id, _save_sam3_images
 
 
 DISPLAY_CATEGORIES = {"television", "tv", "monitor", "display", "laptop"}
+
+REVIEW_DECISIONS = {
+    "object": "accept",
+    "category_mismatch": "uncertain",
+    "uncertain": "uncertain",
+    "false_detection": "reject",
+    "object_fragment": "reject",
+    "duplicate": "reject",
+}
+
+REVIEW_RULES = f"""First decide whether the mask identifies a distinct real object. The input
+category is the original tracking label and can be broader than the visible object.
+{CATEGORY_GRANULARITY_GUIDANCE}
+- `object`: the mask identifies a real object of the tracking category or any compatible
+  synonym or subtype. Keep the tracking category and record the more specific object
+  in observed_category. A table mask showing a desk is an object.
+- `category_mismatch`: the mask identifies a distinct real object whose category is
+  incompatible with the tracking label. Keep the object and record its observed category.
+- `uncertain`: the evidence is insufficient to identify the candidate reliably.
+- `false_detection`: positive visual evidence shows that the mask covers no distinct
+  object, for example a patch of bare wall, wallpaper, floor or ceiling.
+- `object_fragment`: positive visual evidence shows that the mask isolates only a
+  non-independent part, such as trim or one drawer of a larger object.
+An incomplete mask, occlusion, clipping, flatness, translucency, or poor viewing angle
+alone cannot justify removal. A painting or board can be flat and wall-mounted.
+For a neutralized screen, judge the physical display/frame.
+Set observed_category to the visible object's label for object or category_mismatch.
+Use null for false_detection or object_fragment, which have no independent object.
+"""
 
 
 def _neutralize_display_content(image, mask, category):
@@ -181,8 +211,7 @@ def _review_prompt(index_path, decisions_path, count):
     return f"""# Task: audit reconstructed indoor object candidates
 
 One video reconstruction run produced {count} furniture and closed door/window
-candidates. Decide whether each candidate's SAM3 mask actually isolates the claimed
-real object, rather than a piece of the room shell or another false detection.
+candidates. Decide whether each candidate's SAM3 mask identifies a distinct real object.
 This is a semantic/segmentation audit, not a request to rebuild or move anything.
 
 ## How to inspect evidence
@@ -197,41 +226,23 @@ This is a semantic/segmentation audit, not a request to rebuild or move anything
   The category string is a hypothesis, not proof.
 
 ## Decision rules
-- `accept`: the mask contains a real, spatially distinct instance of the claimed object,
-  even if the mask is incomplete or the object is partially occluded.
-- If multiple tracks cover one physical object of the claimed category, accept only
-  the candidate with the clearest and most complete mask coverage across frames.
-  Reject the other tracks as duplicates, including tracks that isolate a real part
-  of the object. Give the kept instance_id and the shared location or feature in
-  each duplicate's reason. Similar appearance or partial masks alone do not establish
-  a duplicate.
-- `reject`: positive visual evidence that this is a false candidate, especially a bare
-  wall/floor/ceiling area, wallpaper, wall panel, baseboard, molding, door/window trim,
-  or another room-shell fragment with no independently existing claimed object.
-- Reject a mask when visible features establish a different object category, even if
-  it isolates a real movable object. For example, reject a TV stand candidate if the
-  views clearly identify a separate coffee table in front of the sofa. Use `uncertain`
-  if the views show only a clipped furniture corner with no identifying features.
-- Do NOT reject merely because an object is flat, thin, wall-mounted, transparent,
-  textureless, partially occluded, seen at an oblique angle, or has an incomplete mask.
-  Real paintings, boards, doors and windows can have all of these properties.
-- Some display evidence is explicitly labelled `neutralized`: unrelated screen imagery
-  was replaced with gray without changing the mask or silhouette. Judge the physical
-  display/frame, and do not reject it merely because its screen content is unavailable.
-- Look for independent boundaries and multi-view support. A flat rectangle alone is not
-  enough evidence for rejection; a painting or board must not be deleted just because
-  it hangs on a wall. Conversely, a featureless wall patch with no separate object
-  boundary should not become furniture.
-- `uncertain`: evidence is genuinely insufficient. Uncertain candidates are retained.
+{REVIEW_RULES}
+- `duplicate`: multiple tracks identify the same physical object across views.
+  Mark the candidate with the most complete mask coverage as object. Give that
+  candidate's ID in retained_instance_id and cite evidence from both tracks.
+  Explain the shared location or feature. Similar appearance or partial masks
+  alone are insufficient. For all other findings use null for retained_instance_id.
 
 ## Output contract
 Write valid JSON to exactly: {decisions_path}
 Shape:
-{{"decisions": [{{"instance_id": "...", "category": "...", "decision": "accept|reject|uncertain", "observation": "what is actually visible", "reason": "concise evidence-based reason", "confidence": 0.0, "evidence": ["absolute image path used"]}}]}}
+{{"decisions": [{{"instance_id": "...", "category": "...", "finding": "object|category_mismatch|uncertain|false_detection|object_fragment|duplicate", "observed_category": null, "retained_instance_id": null, "observation": "what is actually visible", "reason": "concise evidence-based reason", "confidence": 0.0, "evidence": ["absolute image path used"]}}]}}
 - Include exactly one entry for every indexed instance_id, with its exact category.
-- Cite only images from that instance's own index entry, with at least one image per
-  decision. Name the compared candidate in the reason for a duplicate rejection.
-- A reject requires a concrete reason and direct visual evidence, not a guess.
+- Copy at least one exact path from the candidate's own evidence_paths into evidence.
+  For a duplicate, copy at least one path from the retained instance's evidence_paths
+  as well. Cite only those two entries for a duplicate and only the candidate's own
+  entry for every other finding, even if you compared other candidates.
+- A false detection, fragment, or duplicate requires a concrete reason and direct visual evidence.
 - Do not modify evidence or any pipeline files. Do not use the network.
 - After writing decisions.json, re-read it to check JSON validity and full coverage,
   then finish with a short summary.
@@ -262,15 +273,39 @@ def validate_review_decisions(payload, items):
         if entry.get("category") != item["category"]:
             errors.append(f"{instance_id}: category mismatch")
             continue
-        decision = entry.get("decision")
-        if decision not in {"accept", "reject", "uncertain"}:
-            errors.append(f"{instance_id}: invalid decision {decision}")
+        finding = entry.get("finding")
+        if not isinstance(finding, str) or finding not in REVIEW_DECISIONS:
+            errors.append(f"{instance_id}: invalid finding {finding}")
+            continue
+        observed_category = entry.get("observed_category")
+        if observed_category is not None:
+            if not isinstance(observed_category, str) or not observed_category.strip():
+                errors.append(f"{instance_id}: observed_category must be a label or null")
+                continue
+            observed_category = observed_category.strip()
+        if finding in {"object", "category_mismatch"} and observed_category is None:
+            errors.append(f"{instance_id}: identified object requires an observed_category")
+            continue
+        if finding in {"false_detection", "object_fragment"} and observed_category is not None:
+            errors.append(f"{instance_id}: cannot reject a candidate with an independent observed object")
+            continue
+        retained_id = entry.get("retained_instance_id")
+        retained_paths = set()
+        if finding == "duplicate":
+            retained = expected.get(retained_id) if isinstance(retained_id, str) else None
+            if not retained or retained_id == instance_id or retained["kind"] != item["kind"]:
+                errors.append(f"{instance_id}: duplicate requires a different retained instance of the same kind")
+                continue
+            retained_paths = {str(Path(path).resolve()) for path in retained["evidence_paths"]}
+        elif retained_id is not None:
+            errors.append(f"{instance_id}: retained_instance_id is only for duplicates")
             continue
         evidence = entry.get("evidence")
         if not isinstance(evidence, list) or not evidence:
             errors.append(f"{instance_id}: no cited evidence")
             continue
-        allowed = {str(Path(path).resolve()) for path in item["evidence_paths"]}
+        own_paths = {str(Path(path).resolve()) for path in item["evidence_paths"]}
+        allowed = own_paths | retained_paths
         resolved = []
         for path in evidence:
             if not isinstance(path, str):
@@ -281,7 +316,11 @@ def validate_review_decisions(payload, items):
                 errors.append(f"{instance_id}: invalid evidence path {path}")
                 continue
             resolved.append(absolute)
-        if not resolved:
+        if not own_paths.intersection(resolved):
+            errors.append(f"{instance_id}: must cite its own evidence")
+            continue
+        if finding == "duplicate" and not retained_paths.intersection(resolved):
+            errors.append(f"{instance_id}: duplicate must cite the retained instance's evidence")
             continue
         reason = str(entry.get("reason") or "").strip()
         observation = str(entry.get("observation") or "").strip()
@@ -297,12 +336,20 @@ def validate_review_decisions(payload, items):
             "instance_id": instance_id,
             "category": item["category"],
             "kind": item["kind"],
-            "decision": decision,
+            "decision": REVIEW_DECISIONS[finding],
+            "finding": finding,
+            "observed_category": observed_category,
+            "retained_instance_id": retained_id,
             "observation": observation,
             "reason": reason,
             "confidence": float(confidence),
             "evidence": resolved,
         }
+    for instance_id, entry in validated.items():
+        if entry["finding"] == "duplicate":
+            retained = validated.get(entry["retained_instance_id"])
+            if not retained or retained["decision"] != "accept":
+                errors.append(f"{instance_id}: duplicate counterpart must have a valid accept decision")
     missing = sorted(set(expected) - seen)
     if missing:
         errors.append(f"missing decisions: {missing}")
@@ -370,14 +417,11 @@ def run_direct_review(items, client=None, max_attempts=2):
             image = image.copy()
         user = f"""Audit one ordinary indoor reconstruction candidate: {instance_id} ({item['kind']}).
 The attached sheet shows the real frame with the proposed SAM mask and its original crop.
-Accept an incomplete or occluded mask if the visible features still identify the claimed
-object. Reject only when positive evidence shows a room-shell fragment or a different
-object category. A real object with inconclusive category evidence is uncertain. A clipped
-furniture corner alone cannot establish a TV stand or a different furniture category.
-Do not reject a painting, board, door/window, transparent or wall-mounted object merely
-for being flat, thin or incomplete. Judge a neutralized screen by its physical display/frame.
-Return one JSON object with instance_id, category, decision (accept|reject|uncertain),
-observation, reason, confidence (0..1), and evidence (list containing the supplied sheet path).
+{REVIEW_RULES}
+This single-candidate review cannot determine duplicates; use null for retained_instance_id.
+Return one JSON object with instance_id, category, finding, observed_category,
+retained_instance_id, observation, reason, confidence (0..1), and evidence
+(list containing the supplied sheet path).
 Exact instance_id: {instance_id}. Exact category: {item['category']}.
 Evidence sheet: {image_path}
 """
@@ -558,6 +602,9 @@ def run_instance_review(all_instances, all_masks, all_optimal,
             "category": item["category"],
             "kind": item["kind"],
             "decision": "uncertain",
+            "finding": "uncertain",
+            "observed_category": None,
+            "retained_instance_id": None,
             "observation": "No trustworthy agent decision",
             "reason": "Review failed validation; candidate conservatively retained",
             "confidence": 0.0,

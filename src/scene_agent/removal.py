@@ -1,40 +1,28 @@
 """Image evidence and independent verification for furniture removal revisions."""
 
-import re
 from math import dist
 from pathlib import Path
 
-from src.scene_agent.state import read_json, referenced_path, safe_id, write_json_atomic
+from src.scene_agent.evidence import original_track
+from src.scene_agent.state import read_json, referenced_path, write_json_atomic
+from src.scene_agent.swarm import handoff_prompt
 
 
 def removal_evidence(scene_dir, record, review):
     evidence = record.get("evidence") or {}
     images = evidence.get("images") or {}
-    instance_id = record["instance_id"]
-    source_id = next((
-        old_id for old_id, kept_id in (review.get("kept_id_mapping") or {}).get("furniture", {}).items()
-        if kept_id == instance_id
-    ), None)
-    metadata = referenced_path(scene_dir, evidence.get("review_metadata"))
-    if source_id:
-        metadata = scene_dir / "instance_review" / "evidence" / safe_id(source_id) / "metadata.json"
+    track = original_track(scene_dir, record, review)
     views = [
         referenced_path(scene_dir, ref)
         for ref in (images.get("review_sheet"), images.get("sam3_mask_overlay"), evidence.get("reference_crop"))
         if ref
     ]
-    frames = []
-    frame_id = None
-    if metadata and metadata.is_file():
-        frame_id = read_json(metadata, {}).get("optimal_frame_id")
-        if frame_id is not None:
-            frames.append(int(frame_id))
-        views.append(metadata.parent / "evidence_sheet.jpg")
-        for path in sorted(metadata.parent.glob("supplemental_frame_*.jpg")):
-            match = re.fullmatch(r"supplemental_frame_(\d+)\.jpg", path.name)
-            if match:
-                frames.append(int(match[1]))
-                views.append(path)
+    frame_id = track["optimal_frame"]
+    frames = [frame_id] if frame_id is not None else []
+    frames.extend(track["supplemental"])
+    if track["metadata"]:
+        views.append(Path(track["metadata"]).parent / "evidence_sheet.jpg")
+    views.extend(map(Path, track["supplemental"].values()))
     frames = sorted({
         frame for frame in frames
         if (scene_dir / "color" / f"{frame}.jpg").is_file()
@@ -44,6 +32,7 @@ def removal_evidence(scene_dir, record, review):
         "images": list(dict.fromkeys(str(path.resolve()) for path in views if path.is_file())),
         "frames": frames,
         "optimal_frame": int(frame_id) if frame_id is not None and int(frame_id) in frames else None,
+        "original_track_id": track["original_track_id"],
     }
 
 
@@ -72,7 +61,7 @@ def removal_retained_evidence(scene_dir, removed, retained_objects, review):
 
 
 def run_removal_verifier(instance_id, original, retained,
-                         parent_manifest, candidate_manifest, job_dir, runner):
+                         parent_manifest, candidate_manifest, job_dir, runner, *, more_evidence=None):
     def comparison_paths(manifest):
         return {
             item["frame_id"]: str(Path(item["comparison"]).resolve())
@@ -94,6 +83,7 @@ def run_removal_verifier(instance_id, original, retained,
     write_json_atomic(payload_path, {
         "instance_id": instance_id, "original_images": original["images"], "original_frames": original["frames"],
         "comparisons": comparisons, "retained_instances": retained,
+        "original_track_id": original["original_track_id"], "handoff_evidence": more_evidence,
     })
     prompt = f"""Independently verify a candidate removal of {instance_id} from an indoor reconstruction.
 Read {payload_path}. Use read_image on the original mask evidence and the matched before and
@@ -119,7 +109,10 @@ otherwise), observation (specific comparison), and evidence (absolute paths actu
 inspected). For acceptance cite original mask evidence and both sides of at least one
 matched comparison. Do not modify any other file.
 """
+    if more_evidence is not None:
+        prompt += "\n" + handoff_prompt("verifier")
     paths = set(original["images"])
+    paths.update(view["real"] for view in (more_evidence or {}).get("supplemental_views") or [])
     paths.update(view[side] for view in comparisons for side in ("before", "after"))
     paths.update(path for item in retained.values() for path in item["original_images"])
     codex = getattr(runner, "backend", None) == "codex"
