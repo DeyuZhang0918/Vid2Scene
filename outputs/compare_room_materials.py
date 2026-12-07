@@ -57,10 +57,11 @@ def _material_label(recipe, fallback):
 def compare(destination, width=640, samples=16, device="auto", reference_run=None, capture_lighting=False):
     recipe = json.loads((destination / "room_material_report.json").read_text())
     source = Path(recipe["source_scene"])
+    render_source = Path(recipe.get("render_source", source))
     output = destination
     light_rig = None
     before_label = "Original material"
-    before_glb = source / "final_scene.glb"
+    before_glb = Path(recipe["source_glb"]) if "source_glb" in recipe else source / "final_scene.glb"
     if reference_run is not None:
         reference = json.loads((reference_run / "room_material_report.json").read_text())
         if (Path(reference["source_scene"]).resolve() != source.resolve()
@@ -85,8 +86,8 @@ def compare(destination, width=640, samples=16, device="auto", reference_run=Non
     with Image.open(source / "color" / "0.jpg") as image:
         height = max(2, 2 * round(width * image.height / image.width / 2))
     size = (width, height)
-    original = _render(source, before_glb, frames, size, output / "before_materials.mp4", samples, device)
-    rebuilt = _render(source, destination / "final_scene.glb", frames, size,
+    original = _render(render_source, before_glb, frames, size, output / "before_materials.mp4", samples, device)
+    rebuilt = _render(render_source, destination / "final_scene.glb", frames, size,
                       output / "after_materials.mp4", samples, device, light_rig=light_rig)
     width_small = min(width, 420)
     height_small = round(width_small * height / width)

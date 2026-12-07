@@ -136,10 +136,20 @@ def _remove_path(path):
         path.unlink()
 
 
-def _write_scene(scene, path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as file:
-        file.write(scene.export(file_type="glb"))
+def write_metric_glb(original, target, factor):
+    """Apply a root transform without re-encoding textures or local mesh data."""
+    from src.room_material_glb import ShellGLB
+
+    scale_matrix(factor)
+    glb = ShellGLB(original)
+    for scene in glb.doc["scenes"]:
+        children = scene.get("nodes", [])
+        if children:
+            root = glb._add("nodes", {"scale": [float(factor)] * 3, "children": children})
+            scene["nodes"] = [root]
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    glb.write(target)
 
 
 def apply_metric_scale(scene_dir, factor, source_scene_dir=None):
@@ -163,9 +173,8 @@ def apply_metric_scale(scene_dir, factor, source_scene_dir=None):
         raise FileExistsError(f"Unresolved scale backup exists: {backup}")
     staging.mkdir(parents=True)
 
-    scene = trimesh.load(scene_dir / "final_scene.glb", force="scene", process=False)
-    scene.apply_transform(matrix)
-    _write_scene(scene, staging / "final_scene.glb")
+    original_glb = scene_dir / "final_scene.glb"
+    write_metric_glb(original_glb, staging / "final_scene.glb", factor)
     cloud = trimesh.load(scene_dir / "point_cloud.ply", process=False)
     cloud.apply_transform(matrix)
     cloud.export(staging / "point_cloud.ply", file_type="ply")

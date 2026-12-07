@@ -127,28 +127,9 @@ class ShellGLB:
         temp.replace(path)
 
 
-def validate_and_extract(original, rebuilt, shell_names, output, added_ceiling=None):
-    """Check exact graph transforms and mesh arrays, then export the shell on its own."""
-    old = trimesh.load(original, force="scene", process=False)
-    new = trimesh.load(rebuilt, force="scene", process=False)
-    if set(old.graph.nodes_geometry) != set(new.graph.nodes_geometry):
-        raise ValueError("Geometry nodes changed during a material-only rebuild")
-    shell = trimesh.Scene()
-    for name in new.graph.nodes_geometry:
-        before, before_geom = old.graph[name]
-        after, after_geom = new.graph[name]
-        a, b = old.geometry[before_geom], new.geometry[after_geom]
-        if (not np.array_equal(before, after) or not np.array_equal(a.vertices, b.vertices)
-                or not np.array_equal(a.faces, b.faces)):
-            raise ValueError(f"Geometry or transform changed for {name}")
-        if name in shell_names:
-            shell.add_geometry(b, geom_name=name, node_name=name, transform=after)
-    if added_ceiling is not None:
-        if "ceiling" in shell_names:
-            raise ValueError("Cannot add a ceiling to a shell that already has one")
-        shell.add_geometry(added_ceiling, geom_name="ceiling", node_name="ceiling", transform=GLB_TO_ZUP.T)
-    # Trimesh re-encodes the shell images but omits normal strength and sampler settings.
-    with Path(rebuilt).open("rb") as stream:
+def room_texture_postprocessor(original):
+    """Keep fitted shell sampler and strength settings through a Trimesh export."""
+    with Path(original).open("rb") as stream:
         _, _, _, json_length, _ = struct.unpack("<4sIII4s", stream.read(20))
         source_tree = json.loads(stream.read(json_length))
     source_materials = {m["name"]: m for m in source_tree.get("materials", [])
@@ -178,6 +159,30 @@ def validate_and_extract(original, rebuilt, shell_names, output, added_ceiling=N
             for name in ("baseColorTexture", "metallicRoughnessTexture"):
                 restore(old_pbr.get(name), new_pbr.get(name))
 
+    return restore_texture_controls
+
+
+def validate_and_extract(original, rebuilt, shell_names, output, added_ceiling=None):
+    """Check exact graph transforms and mesh arrays, then export the shell on its own."""
+    old = trimesh.load(original, force="scene", process=False)
+    new = trimesh.load(rebuilt, force="scene", process=False)
+    if set(old.graph.nodes_geometry) != set(new.graph.nodes_geometry):
+        raise ValueError("Geometry nodes changed during a material-only rebuild")
+    shell = trimesh.Scene()
+    for name in new.graph.nodes_geometry:
+        before, before_geom = old.graph[name]
+        after, after_geom = new.graph[name]
+        a, b = old.geometry[before_geom], new.geometry[after_geom]
+        if (not np.array_equal(before, after) or not np.array_equal(a.vertices, b.vertices)
+                or not np.array_equal(a.faces, b.faces)):
+            raise ValueError(f"Geometry or transform changed for {name}")
+        if name in shell_names:
+            shell.add_geometry(b, geom_name=name, node_name=name, transform=after)
+    if added_ceiling is not None:
+        if "ceiling" in shell_names:
+            raise ValueError("Cannot add a ceiling to a shell that already has one")
+        shell.add_geometry(added_ceiling, geom_name="ceiling", node_name="ceiling", transform=GLB_TO_ZUP.T)
+    restore_texture_controls = room_texture_postprocessor(rebuilt)
     output.write_bytes(trimesh.exchange.gltf.export_glb(shell, tree_postprocessor=restore_texture_controls))
     exported = trimesh.load(output, force="scene", process=False)
     if set(exported.graph.nodes_geometry) != set(shell.graph.nodes_geometry):

@@ -110,7 +110,7 @@ def _store_observations(sample, ids, rgb, scores):
 
 
 def gather_evidence(scene_dir, surfaces, footprint, output, pixels_per_meter=80, *,
-                    reserve_review=False, observe_trim=False):
+                    reserve_review=False, observe_trim=False, fitting_scale=1.):
     """Keep the optional visual review views separate from fit and final evaluation."""
     records = load_shell_mask_cache(scene_dir)
     if not records:
@@ -143,8 +143,10 @@ def gather_evidence(scene_dir, surfaces, footprint, output, pixels_per_meter=80,
             raise ValueError(f"Missing or incompatible RGB/depth at frame {frame}")
         rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
         depth = raw_depth.astype(np.float32) / 1000.
+        depth *= fitting_scale
         intrinsic = np.loadtxt(scene_dir / "intrinsics" / (frame_stem + ".txt")).astype(np.float32)
         extrinsic = np.loadtxt(scene_dir / "extrinsics" / (frame_stem + ".txt")).astype(np.float32)
+        extrinsic[:3, 3] *= fitting_scale
         masks = {kind: cv2.erode(mask.astype(np.uint8), kernel) != 0 for kind, mask in masks.items()}
         split = {2: "heldout", 1: "review" if reserve_review else "fit"}.get(frame % 5, "fit")
         screen = {}

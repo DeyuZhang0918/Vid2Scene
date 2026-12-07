@@ -180,6 +180,45 @@ def _freeze_room_geometry(vggt_results, wall_masks, floor_masks, args, object_ma
     return floor_lo, floor_hi, floor_points
 
 
+def _build_room_shell(args, point_cloud, base_bounds, floor_points, xy_bounds, layout, height, height_source, openings):
+    floor, floor_info = create_textured_floor(
+        point_cloud, base_bounds, args.floor_material, floor_points=floor_points,
+        margin=args.floor_margin, thickness=args.floor_thickness, tile_size=args.floor_tile_size,
+        xy_bounds=xy_bounds,
+    )
+    if layout is not None:
+        shell, wall_info = create_layout_shell(
+            layout, height, height_source, floor_info, floor.visual.material, args.wall_material,
+            args.wall_thickness, args.wall_tile_size, openings,
+        )
+        floor_info.update(xy_bounds=wall_info['floor_xy_bounds'], footprint_xy=layout['footprint_xy'],
+                          xy_bounds_source='wall_step')
+        return shell, floor_info, wall_info
+    shell = {'floor': floor}
+    wall_info = None
+    if args.wall_material:
+        walls, wall_info = create_textured_walls(
+            floor, base_bounds, args.wall_material, thickness=args.wall_thickness, tile_size=args.wall_tile_size,
+            height=height, height_source=height_source, openings=openings,
+        )
+        if not walls:
+            raise RuntimeError('No wall meshes could be generated from the floor perimeter')
+        shell.update((wall.metadata['name'], wall) for wall in walls)
+    return shell, floor_info, wall_info
+
+
+def _calibrate_for_pipeline(args, *, estimate_only=False):
+    from outputs.calibrate_metric_scale import calibrate_scene_scale
+    from src.metric_scale import MetricScaleConfig
+
+    return calibrate_scene_scale(
+        args.output_path, checkpoint=args.moge_checkpoint, moge_python=args.moge_python,
+        config=MetricScaleConfig(max_inferences=args.metric_scale_candidates),
+        resolution_level=args.metric_scale_resolution_level, num_tokens=args.metric_scale_num_tokens,
+        estimate_only=estimate_only,
+    )
+
+
 def main(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     frames = load_video_frames(args.input_video, args.max_frames).to(device)
@@ -394,6 +433,30 @@ def main(args):
     generation_masks.update(structure_masks)
     generation_optimal_ids = dict(all_optimal_frame_ids)
     generation_optimal_ids.update(structure_optimal_ids)
+    shell_fit = None
+    fitted_room_views = {}
+    if args.room_material_fit:
+        from src.room_material_stage import fit_provisional_shell, read_fit_options, render_shell_references
+
+        scale = _calibrate_for_pipeline(args, estimate_only=True)
+        if scale.get('status') != 'estimated':
+            raise RuntimeError('Early room material fitting needs an accepted MoGe-3 scale estimate. '
+                               'See metric_scale/metric_scale_report.json')
+        shell, early_floor, early_walls = _build_room_shell(
+            args, vggt_prediction_results['point_cloud_data'],
+            np.array([np.r_[floor_lo, 0.], np.r_[floor_hi, wall_height]]), floor_points,
+            (floor_lo, floor_hi), room_layout if wall_segments is not None else None,
+            wall_height, room_height_report['source'], [],
+        )
+        folder = os.path.join(args.output_path, 'room_material_fit')
+        shell_fit = fit_provisional_shell(
+            args.output_path, folder, shell, early_floor, early_walls,
+            read_fit_options(args.room_material_fit, args.codex_bin), scale['factor'],
+        )
+        if not args.disable_replacement:
+            fitted_room_views = render_shell_references(
+                folder, [frame for frames in generation_optimal_ids.values() for frame in frames],
+            )
     with open(os.path.join(args.output_path, 'structure_generation_map.json'), 'w') as file:
         json.dump({'size_source': 'sam3d_complete_mesh', 'instances': generation_map}, file, indent=2)
 
@@ -524,6 +587,7 @@ def main(args):
             args.output_path,
             replacement_config,
             device=device,
+            fitted_room_views=fitted_room_views,
         )
     print(f"[Stage 3.5] replacement summary: {replacement_manifest.get('summary')}")
 
@@ -857,6 +921,7 @@ def main(args):
                     replacement_config,
                     door_depth=args.door_depth,
                     window_depth=args.window_depth,
+                    fitted_room_views=fitted_room_views,
                 )
                 structure_openings = [instance['opening'] for instance in structure_instances]
                 structure_report['asset_summary'] = structure_manifest.get('summary')
@@ -893,47 +958,17 @@ def main(args):
             flush=True,
         )
     if args.floor_material:
-        floor, floor_info = create_textured_floor(
-            vggt_prediction_results['point_cloud_data'],
-            base_scene_bounds,
-            args.floor_material,
-            floor_points=floor_points,
-            margin=args.floor_margin,
-            thickness=args.floor_thickness,
-            tile_size=args.floor_tile_size,
-            xy_bounds=(floor_lo, floor_hi),
+        shell, floor_info, wall_material_info = _build_room_shell(
+            args, vggt_prediction_results['point_cloud_data'], base_scene_bounds, floor_points,
+            (floor_lo, floor_hi), room_layout if wall_segments is not None else None,
+            wall_height, room_height_report['source'], structure_openings,
         )
-        if wall_segments is None:
-            scene.add_geometry(floor, geom_name='floor', node_name='floor')
-        else:
-            shell, wall_material_info = create_layout_shell(
-                room_layout, wall_height, room_height_report['source'], floor_info, floor.visual.material,
-                args.wall_material, args.wall_thickness, args.wall_tile_size, structure_openings,
-            )
-            for name, mesh in shell.items():
-                scene.add_geometry(mesh, geom_name=name, node_name=name)
-            floor_info.update(xy_bounds=wall_material_info['floor_xy_bounds'],
-                              footprint_xy=room_layout['footprint_xy'], xy_bounds_source='wall_step')
+        for name, mesh in shell.items():
+            scene.add_geometry(mesh, geom_name=name, node_name=name)
         floor_info['exported_coordinate_system'] = 'glb_y_up'
         with open(os.path.join(args.output_path, 'floor_material.json'), 'w') as file:
             json.dump(floor_info, file, indent=2)
         print(f"Added textured floor: {floor_info}")
-    if args.wall_material and wall_segments is None:
-        wall_meshes, wall_material_info = create_textured_walls(
-            floor,
-            base_scene_bounds,
-            args.wall_material,
-            thickness=args.wall_thickness,
-            tile_size=args.wall_tile_size,
-            height=wall_height,
-            height_source=room_height_report['source'],
-            openings=structure_openings,
-        )
-        if not wall_meshes:
-            raise RuntimeError('No wall meshes could be generated from the floor perimeter')
-        for wall in wall_meshes:
-            name = wall.metadata['name']
-            scene.add_geometry(wall, geom_name=name, node_name=name)
     if args.wall_material:
         wall_material_info['exported_coordinate_system'] = 'glb_y_up'
         with open(os.path.join(args.output_path, 'wall_material.json'), 'w') as file:
@@ -951,18 +986,14 @@ def main(args):
             )
     # z-up to y-up
     scene.apply_transform(np.array([[1, 0, 0, 0],[0, 0, 1, 0],[0, -1, 0, 0],[0, 0, 0, 1]]))
-    scene.export(os.path.join(args.output_path, "final_scene.glb"))
+    final_glb = os.path.join(args.output_path, "final_scene.glb")
+    scene.export(final_glb)
+    if shell_fit is not None:
+        from src.room_material_stage import apply_shell_fit
+
+        apply_shell_fit(final_glb, wall_material_info, shell_fit)
     if args.metric_scale:
-        from outputs.calibrate_metric_scale import calibrate_scene_scale
-        from src.metric_scale import MetricScaleConfig
-        report = calibrate_scene_scale(
-            args.output_path,
-            checkpoint=args.moge_checkpoint,
-            moge_python=args.moge_python,
-            config=MetricScaleConfig(max_inferences=args.metric_scale_candidates),
-            resolution_level=args.metric_scale_resolution_level,
-            num_tokens=args.metric_scale_num_tokens,
-        )
+        report = _calibrate_for_pipeline(args)
         if report.get("status") != "applied":
             raise RuntimeError(
                 "MoGe-3 metric calibration did not pass geometric quality checks; "
@@ -1005,6 +1036,8 @@ if __name__ == "__main__":
     parser.add_argument("--wall_thickness", type=float, default=0.025, help="Wall slab thickness in meters")
     parser.add_argument("--default_room_height", type=float, default=2.8, help="Room height used only when no consistent ceiling estimate is available")
     parser.add_argument("--metric_scale", action="store_true", help="Apply opt-in MoGe-3 metric calibration after exporting the final scene")
+    parser.add_argument("--room_material_fit", metavar="OPTIONS_JSON",
+                        help="Fit the provisional shell before SAM3D using a JSON list of offline fitter options")
     parser.add_argument("--moge_checkpoint", default="./models/MoGe3/moge-3-vitg/model.pt", help="Local MoGe-3 ViTG model.pt used by --metric_scale")
     parser.add_argument("--moge_python", default="./MoGe/.venv/bin/python", help="Python executable in the isolated MoGe environment")
     parser.add_argument("--metric_scale_candidates", type=int, default=3, help="Maximum shortlisted frames to infer before choosing the best geometric fit")
@@ -1047,6 +1080,10 @@ if __name__ == "__main__":
         raise NotADirectoryError(f"Floor material directory not found: {args.floor_material}")
     if args.wall_material and not os.path.isdir(args.wall_material):
         raise NotADirectoryError(f"Wall material directory not found: {args.wall_material}")
+    if args.room_material_fit and not (args.metric_scale and args.wall_material):
+        parser.error('--room_material_fit requires --metric_scale and a floor/wall shell')
+    if args.room_material_fit and not os.path.isfile(args.room_material_fit):
+        parser.error(f'Room material options file not found: {args.room_material_fit}')
     if args.door_depth <= 0 or args.window_depth <= 0:
         parser.error('--door_depth and --window_depth must be positive')
     if args.metric_scale:

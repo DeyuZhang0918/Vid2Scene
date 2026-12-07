@@ -123,6 +123,37 @@ python main.py \
 
 The main output is `outputs/<scene>/final_scene.glb` together with per-stage audit artifacts (`replacements/`, `structures/`, `scene_structure_graph.json`, validation reports, and more).
 
+### Fit the room shell before object generation
+
+Use `--room_material_fit room_material_options.json` together with `--metric_scale`,
+`--floor_material` and `--wall_material`. The JSON file is a list of the same
+options accepted by `outputs/rebuild_room_materials.py`. For a carpeted room with
+wood trim, an example is
+
+```json
+[
+  "--floor-candidate", "ambientcg:Carpet012",
+  "--floor-pattern", "carpet_tiles",
+  "--fit-seams", "--detect-trim",
+  "--trim-candidate", "polyhaven:oak_veneer_01"
+]
+```
+
+The pipeline estimates scale with MoGe-3 before SAM3D, then uses the offline
+fitter on the provisional shell. The fitted shell and saved cameras share the
+current reconstruction coordinates. Stage 3.5 receives a render of the fitted
+shell from each object's selected capture camera alongside the original
+evidence. Initial scene export reuses the selected PBR materials on wall pieces
+and floor, including walls cut around final door and window openings. The final
+export and camera trajectory receive normal metric calibration afterward. Scene
+Agent revisions reuse the saved fit when they rebuild the shell.
+
+`room_material_fit/room_shell.glb` is the fitted provisional shell. Its report
+and evidence are compatible with `outputs/compare_room_materials.py`, which
+renders the base and fitted shells from matching captured cameras. The fit
+configuration and camera snapshots allow the comparison to be repeated after
+the metric export.
+
 ### Orthogonal wall protrusions and recesses
 
 `main.py` and `outputs/run_stage35_batch.py` default to `--room_layout_mode wall_step`.

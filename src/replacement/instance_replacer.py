@@ -193,13 +193,20 @@ def _write_run_wrapper(job_dir, sand3d_root):
     wrapper.chmod(0o755)
 
 
-def _dsh_prompt(category, target, job_dir, sand3d_root, front_generation, retry_hint=None):
+def _dsh_prompt(category, target, job_dir, sand3d_root, front_generation, retry_hint=None, *, fitted_room_view=None):
     dims = _target_dims_mm(target)
     slug = re.sub(r"[^a-z0-9]+", "_", category.lower()).strip("_") or "object"
     candidates = front_generation["candidates"]
     candidate_lines = "\n".join(
         f"- {candidate['candidate_id']}: {candidate['path']}" for candidate in candidates
     )
+    shell_context = ""
+    if fitted_room_view:
+        shell_context = (
+            f"Use read_image on {fitted_room_view} for the fitted walls and floor from the same capture camera. "
+            "Use the shell's material boundaries and fixed details to distinguish the room backdrop, "
+            "object boundaries and occluders. Confirm object details against the original capture.\n"
+        )
     prompt = f"""# Task: choose the best complete reference and build one sand3d object
 
 You are both the reference-image selector and procedural modeler for one {category}.
@@ -213,7 +220,7 @@ Then use read_image on the original real-photo crop and background-removed cutou
 - {job_dir}/reference_crop.jpg
 - {job_dir}/reference_cutout.jpg
 Also inspect {job_dir}/sam3_mask_overlay.jpg to understand visible evidence and occlusion.
-
+{shell_context}
 Compare all candidates against the original evidence. Choose the candidate that best
 recovers the complete intended object with continuous necessary parts (for example a
 sofa back, arms, cushions and legs), faithful proportions/materials and few inventions.
@@ -488,7 +495,7 @@ def _update_front_record(record, front, sam3_images, reference, job_dir, categor
 
 def process_procedural_asset(instance_id, category, target, image_rgb, mask,
                              output_root, front_generator, config,
-                             use_target_aspect=True):
+                             use_target_aspect=True, *, fitted_room_view=None):
     """Generate three references, then let one DSH job select and model the asset."""
     safe_id = _safe_id(instance_id)
     job_dir = Path(output_root) / safe_id
@@ -515,6 +522,11 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
             **sam3_images, "sam3_crop_rgb": reference["paths"].get("crop"),
             "sam3_cutout_white": reference["paths"].get("cutout"),
         }
+        room_reference = None
+        if fitted_room_view is not None:
+            room_reference = job_dir / "fitted_room_reference.png"
+            shutil.copyfile(fitted_room_view, room_reference)
+            record["object_images"]["fitted_room_reference"] = str(room_reference)
         front_started = time.time()
         generation = front_generator.generate_candidates(category, reference, str(job_dir))
         front = front_generator.selected_from_cache(generation) or generation
@@ -526,6 +538,8 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
         cached_artifacts = _summarize_agent_artifacts(job_dir, slug)
         provenance_path = job_dir / "agent_asset.json"
         provenance = {"backend": config.agent_backend}
+        if room_reference:
+            provenance["fitted_room_reference_sha256"] = SeedreamFrontView._file_sha256(room_reference)
         if config.agent_backend == "codex":
             provenance.update(
                 model=CODEX_MODEL, reasoning_effort=CODEX_REASONING,
@@ -570,6 +584,7 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
         for attempt in range(config.max_attempts):
             prompt = _dsh_prompt(
                 category, target, job_dir, config.sand3d_root, generation, retry_hint=retry_hint,
+                fitted_room_view=room_reference,
             )
             dsh_started = time.time()
             runner = make_runner(
@@ -581,6 +596,8 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
             if config.agent_backend == "codex":
                 prefix = "codex"
                 agent_inputs["read_evidence"] = [*_required_front_images(generation), job_dir / "sam3_mask_overlay.jpg"]
+                if room_reference:
+                    agent_inputs["read_evidence"].append(room_reference)
             dsh_result = runner.run(job_dir, prompt, tag=f"{prefix}_attempt{attempt}", **agent_inputs)
             selection_error = None
             try:
@@ -656,12 +673,13 @@ def process_procedural_asset(instance_id, category, target, image_rgb, mask,
 
 
 def _process_one_instance_asset(instance, output_root, front_generator, config,
-                                optimal_frame_id, colors, color_mask):
+                                optimal_frame_id, colors, color_mask, fitted_room_view):
     target = canonical_target_extents(instance["original_mesh"])
     return process_procedural_asset(
         instance["instance_id"], instance["category"], target,
         colors[optimal_frame_id], color_mask, output_root,
         front_generator, config, use_target_aspect=True,
+        fitted_room_view=fitted_room_view,
     )
 
 
@@ -692,6 +710,8 @@ def run_stage35_replacement(
     output_path,
     config,
     device="cuda",
+    *,
+    fitted_room_views=None,
 ):
     """Run Stage 3.5 in place; returns (all_instances, manifest)."""
     output_root = Path(output_path).resolve() / "replacements"
@@ -709,6 +729,7 @@ def run_stage35_replacement(
         candidate_count=config.front_view_candidates,
     )
     instances = _collect_instances(all_instances, deduplicated_all_masks, all_optimal_frame_ids)
+    fitted_room_views = fitted_room_views or {}
     print(f"[Stage 3.5] Generating {config.front_view_candidates} candidates per instance")
     colors = vggt_results["colors"]
     extrinsics = vggt_results["extrinsics"]
@@ -723,6 +744,7 @@ def run_stage35_replacement(
                 _process_one_instance_asset,
                 instance, str(output_root), front_generator, config,
                 instance["optimal_frame_id"], colors, instance["mask"],
+                fitted_room_views.get(instance["optimal_frame_id"]),
             ): instance["instance_id"]
             for instance in instances
         }

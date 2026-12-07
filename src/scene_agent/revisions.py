@@ -306,6 +306,12 @@ def rebuild_scene(scene_dir, state, baseline_scene, output_path):
         state["room"]["wall_material_info"] = info
     scene.apply_transform(GLB_TO_ZUP.T)
     _atomic_glb(scene, output_path)
+    fit_folder = scene_dir / "room_material_fit"
+    if room.get("wall_material_info") and (fit_folder / "selected_materials.json").is_file():
+        from src.room_material_stage import apply_shell_fit, load_shell_fit
+
+        apply_shell_fit(output_path, room["wall_material_info"], load_shell_fit(fit_folder),
+                        applied_metric_scale=state.get("metric_scale_factor") or 1.)
     return scene
 
 

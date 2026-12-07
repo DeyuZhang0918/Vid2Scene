@@ -144,7 +144,7 @@ def audit_structure_materials(parts, category):
 
 
 def run_structure_replacements(instances, vggt_results, output_path, config,
-                               door_depth=0.08, window_depth=0.06):
+                               door_depth=0.08, window_depth=0.06, *, fitted_room_views=None):
     """Bake generated parts into each complete SAM3D local frame, keeping its wall T."""
     output_root = Path(output_path).resolve() / "structures"
     output_root.mkdir(parents=True, exist_ok=True)
@@ -168,6 +168,7 @@ def run_structure_replacements(instances, vggt_results, output_path, config,
     )
     started = time.time()
     records = {}
+    fitted_room_views = fitted_room_views or {}
     colors = vggt_results["colors"]
     with ThreadPoolExecutor(max_workers=max(1, config.model_workers)) as pool:
         futures = {}
@@ -182,7 +183,7 @@ def run_structure_replacements(instances, vggt_results, output_path, config,
                 process_procedural_asset,
                 instance["structure_id"], instance["category"], target,
                 colors[frame_id], mask, str(output_root), front_generator, config,
-                False,
+                False, fitted_room_view=fitted_room_views.get(frame_id),
             )
             futures[future] = instance["structure_id"]
         for future in as_completed(futures):

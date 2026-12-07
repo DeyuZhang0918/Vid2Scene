@@ -59,7 +59,7 @@ def calibrate_scene_scale(source_scene_dir, output_scene_dir=None, checkpoint=No
                           estimate_only=False):
     source = Path(source_scene_dir).resolve()
     destination = Path(output_scene_dir).resolve() if output_scene_dir else source
-    if not (source / "final_scene.glb").is_file():
+    if not (estimate_only and source == destination) and not (source / "final_scene.glb").is_file():
         raise FileNotFoundError(source / "final_scene.glb")
     source_report = _read_json(source / "metric_scale" / "metric_scale_report.json")
     if source_report and source_report.get("status") == "applied" and source != destination:

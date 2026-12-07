@@ -1,6 +1,7 @@
 """Fit and export shell materials offline from an existing metric Vid2Scene result."""
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -163,7 +164,8 @@ def _preview_frames(evidence, frame_residue=2, limit=8):
     return picked
 
 
-def _write_glb(original, path, surfaces, selected, *, save_maps=False):
+def write_fitted_materials(original, path, surfaces, selected, *, save_maps=False, fitting_scale=1.):
+    path = Path(path)
     glb = ShellGLB(original)
     for surface in surfaces:
         treatment, report = selected[surface.name]
@@ -171,7 +173,7 @@ def _write_glb(original, path, surfaces, selected, *, save_maps=False):
             continue
 
         def map_uv(world):
-            relative = world - surface.origin
+            relative = world * fitting_scale - surface.origin
             xy = np.stack((relative @ surface.u, relative @ surface.v), axis=-1)
             if treatment.get("clamp_uv"):
                 return xy / [surface.width, surface.height]
@@ -195,8 +197,17 @@ def rebuild(args):
     state = json.loads((source / "scene_state.json").read_text())
     if state.get("length_unit") != "meter":
         raise ValueError("Select an already metric-calibrated source scene")
+    fit_shell_materials(args, source, destination, state, source / "final_scene.glb")
+
+
+def fit_shell_materials(args, source, destination, state, original, *, fitting_scale=1., render_source=None):
+    """Fit in metric space while exporting UVs in the input geometry's coordinate frame."""
+    if not np.isfinite(fitting_scale) or fitting_scale <= 0:
+        raise ValueError("Material fitting requires a positive finite metric scale")
     surfaces, footprint = shell_surfaces(state["room"])
-    if args.wood_band and args.wood_band[1] >= state["room"]["height"]:
+    surfaces = [replace(surface, origin=surface.origin * fitting_scale, width=surface.width * fitting_scale,
+                        height=surface.height * fitting_scale) for surface in surfaces]
+    if args.wood_band and args.wood_band[1] >= state["room"]["height"] * fitting_scale:
         raise ValueError("The wood band must fit below the ceiling")
     cache = args.cache_dir.resolve() if args.cache_dir else destination.parent / "material_cache"
     source_floor = state["room"].get("floor_material")
@@ -209,9 +220,9 @@ def rebuild(args):
     )
     if not floor:
         raise ValueError("Provide a floor material directory, asset ID or ambientCG query")
-    original = source / "final_scene.glb"
-    evidence = gather_evidence(source, surfaces, footprint, destination / "evidence", args.pixels_per_meter,
-                               reserve_review=args.review_materials, observe_trim=args.detect_trim)
+    evidence = gather_evidence(source, surfaces, footprint * fitting_scale, destination / "evidence",
+                               args.pixels_per_meter, reserve_review=args.review_materials,
+                               observe_trim=args.detect_trim, fitting_scale=fitting_scale)
     walls = [surface for surface in surfaces if surface.kind == "wall"]
     trim, trim_proposals = detect_trim(walls, evidence) if args.detect_trim else ({}, [])
     wood = load_candidate(args.trim_candidate, cache, 1., library=args.material_library) if (
@@ -246,7 +257,7 @@ def rebuild(args):
 
     def export_variant(path, variant):
         selected = {name: values[min(variant, len(values) - 1)] for name, values in options.items()}
-        _write_glb(original, path, surfaces, selected)
+        write_fitted_materials(original, path, surfaces, selected, fitting_scale=fitting_scale)
 
     review = None
     if args.review_materials:
@@ -256,14 +267,15 @@ def rebuild(args):
             name: [{key: report[key] for key in keys if key in report} for _, report in choices]
             for name, choices in options.items()
         }
-        review = review_materials(source, destination / "review", review_options,
+        review = review_materials(render_source or source, destination / "review", review_options,
                                   _preview_frames(evidence, frame_residue=1, limit=4),
                                   export_variant, args.codex_bin)
     choices = review["choices"] if review else {}
     selected = {name: values[choices.get(name, {}).get("variant", 0)] for name, values in options.items()}
     reports = {name: report for name, (_, report) in selected.items()}
     new_glb = destination / "final_scene.glb"
-    modified_nodes = _write_glb(original, new_glb, surfaces, selected, save_maps=True)
+    modified_nodes = write_fitted_materials(original, new_glb, surfaces, selected, save_maps=True,
+                                           fitting_scale=fitting_scale)
     added_ceiling = None
     ceiling_report = reports["ceiling"]
     if args.complete_ceiling and ceiling_report["status"] == "evidence_only_no_mesh":
@@ -274,7 +286,8 @@ def rebuild(args):
             roughnessFactor=ceiling_report["roughness"], metallicFactor=0.,
         )
         added_ceiling = _solid(footprint, height, height + thickness, ceiling_matte, 1.)
-        ceiling_report["shell_only_ceiling"] = {"bottom_z_m": height, "thickness_m": thickness}
+        ceiling_report["shell_only_ceiling"] = {"bottom_z_m": height * fitting_scale,
+                                               "thickness_m": thickness * fitting_scale}
     verification = validate_and_extract(original, new_glb, {name for s in surfaces for name in s.nodes},
                                         destination / "room_shell.glb", added_ceiling=added_ceiling)
     libraries_used = {item["provider"] for item in reports.values()
@@ -284,7 +297,9 @@ def rebuild(args):
         libraries_used.add(trim_source["provider"])
     libraries_used = sorted(libraries_used)
     report = {
-        "source_scene": str(source), "source_revision": state["revision"],
+        "source_scene": str(source), "source_revision": state["revision"], "source_glb": str(original),
+        "render_source": str(render_source or source),
+        "fitting_scale": fitting_scale,
         "material_library": args.material_library, "material_libraries_used": libraries_used,
         "polyhaven_credit": "Textures from Poly Haven (https://polyhaven.com)" if "polyhaven" in libraries_used else None,
         "pixels_per_meter": args.pixels_per_meter,
@@ -303,12 +318,10 @@ def rebuild(args):
                       "polyhaven_credit": report["polyhaven_credit"],
                       "surfaces": {key: [item["status"], item.get("asset"), item["fit_coverage"]]
                                    for key, item in reports.items()}, **verification}, indent=2))
+    return surfaces, selected, report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scene_dir", type=Path)
-    parser.add_argument("output_dir", type=Path)
+def add_fit_options(parser):
     parser.add_argument("--material-library", choices=LIBRARIES, default=DEFAULT_LIBRARY,
                         help="Library for online queries and unqualified asset IDs (default: %(default)s)")
     parser.add_argument("--floor-candidate", action="append", default=[], metavar="ASSET_ID_OR_DIR")
@@ -332,7 +345,10 @@ def main():
     parser.add_argument("--query-limit", type=int, choices=range(1, 11), default=3)
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--pixels-per-meter", type=int, default=80)
-    args = parser.parse_args()
+
+
+def parse_fit_options(parser, argv=None):
+    args = parser.parse_args(argv)
     if not 20 <= args.pixels_per_meter <= 200:
         parser.error("--pixels-per-meter must be between 20 and 200")
     if args.wood_band and (not 0 <= args.wood_band[0] < args.wood_band[1]
@@ -340,6 +356,15 @@ def main():
         parser.error("--wood-band requires increasing heights, default wall paint and no automatic trim")
     if args.trim_candidate and not args.detect_trim:
         parser.error("--trim-candidate requires --detect-trim")
+    return args
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scene_dir", type=Path)
+    parser.add_argument("output_dir", type=Path)
+    add_fit_options(parser)
+    args = parse_fit_options(parser)
     cv2.setNumThreads(1)
     rebuild(args)
 
