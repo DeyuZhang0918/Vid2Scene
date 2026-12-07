@@ -220,15 +220,6 @@ def _calibrate_for_pipeline(args, *, estimate_only=False):
 
 
 def main(args):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    frames = load_video_frames(args.input_video, args.max_frames).to(device)
-    print(f"Loaded {len(frames)} frames for processing.")
-    vggt_model = load_vggt_model().to(device)
-    vggt_prediction_results = vggt_predict(frames, vggt_model)
-    vggt_model = unload_model(vggt_model)
-    del frames
-    torch.cuda.empty_cache()
-
     if args.category_path:
         with open(args.category_path, 'r') as f:
             category_data = json.load(f)
@@ -238,22 +229,20 @@ def main(args):
         }
         detected_categories = list(categories_and_relations.keys())
     else:
-        client = make_json_client(
-            args.agent_backend, os.path.join(args.output_path, 'agent_calls'), codex_bin=args.codex_bin,
-        )
-        detected_categories, discovery_frame_ids = discover_categories(
-            vggt_prediction_results['colors'],
-            vggt_prediction_results['extrinsics'],
-            client,
-            num_frames=args.discovery_frames,
+        detected_categories = discover_categories(
+            args.input_video, args.output_path, codex_bin=args.codex_bin,
         )
         categories_and_relations = {category: None for category in detected_categories}
-        with open(os.path.join(args.output_path, 'discovered_categories.json'), 'w') as f:
-            json.dump({
-                'categories': detected_categories,
-                'frame_ids': discovery_frame_ids,
-            }, f, indent=2, ensure_ascii=False)
     print(f"Detected categories: {detected_categories}")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    frames = load_video_frames(args.input_video, args.max_frames).to(device)
+    print(f"Loaded {len(frames)} frames for processing.")
+    vggt_model = load_vggt_model().to(device)
+    vggt_prediction_results = vggt_predict(frames, vggt_model)
+    vggt_model = unload_model(vggt_model)
+    del frames
+    torch.cuda.empty_cache()
 
     # Stage 2: Spatial-Guided Visual Deduplication
 
@@ -1020,8 +1009,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Vid2Scene pipeline")
     parser.add_argument("--input_video", type=str, default='./assets/example/hallway.mp4', help="Path to input video file or directory of images")
     parser.add_argument("--output_path", type=str, default='./outputs/hallway', help="Directory to save output results")
-    parser.add_argument("--category_path", type=str, default=None, help="Optional JSON override for categories and relationships. Omit to discover categories with the selected agent backend.")
-    parser.add_argument("--discovery_frames", type=int, default=20, help="Number of spatially distributed frames for category discovery")
+    parser.add_argument("--category_path", type=str, default=None, help="Optional JSON override for categories and relationships. Omit to let Codex discover categories from the input media.")
     parser.add_argument("--alignment_radius", type=int, default=2, help="Temporal radius of views used for visual-spatial alignment")
     parser.add_argument("--alignment_iterations", type=int, default=3, help="Maximum render-match-optimize iterations per instance")
     parser.add_argument("--alignment_rotation_mode", type=str, default="yaw", choices=["yaw", "full"], help="Stage 4 Umeyama rotation constraint: yaw only (around world +Z) or full rotation")

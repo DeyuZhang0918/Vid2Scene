@@ -132,15 +132,16 @@ class CodexRunner:
     reasoning_effort = CODEX_REASONING
 
     def __init__(self, codex_bin="codex", timeout=900, *, readonly=False):
-        self.executable = shutil.which(codex_bin)
-        if not self.executable:
+        executable = shutil.which(codex_bin)
+        if not executable:
             raise RuntimeError(f"Codex executable not found: {codex_bin}")
+        self.executable = str(Path(executable).absolute())
         self.timeout = float(timeout)
         self.readonly = readonly
 
-    def run(self, job_dir, prompt, tag="codex", *, images=(), schema=None, read_evidence=()):
+    def run(self, job_dir, prompt, tag="codex", *, images=(), schema=None, read_evidence=(), output_dir=None):
         job_dir = Path(job_dir).resolve()
-        out_dir = job_dir / f"{tag}_outputs"
+        out_dir = Path(output_dir).resolve() if output_dir is not None else job_dir / f"{tag}_outputs"
         out_dir.mkdir(parents=True, exist_ok=True)
         final_path = out_dir / "final.txt"
         final_path.unlink(missing_ok=True)

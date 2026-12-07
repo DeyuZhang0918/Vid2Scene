@@ -222,7 +222,7 @@ def process_entry(entry, output_directory, scene_stats, environment, render_envi
         command = [
             sys.executable, 'main.py', '--input_video', str(input_path),
             '--output_path', str(output_directory), '--max_frames', '200',
-            '--discovery_frames', '20', '--alignment_radius', '2',
+            '--alignment_radius', '2',
             '--alignment_iterations', '3',
             '--floor_material', './materials/WoodFloor007_2K-PNG',
             '--wall_material', './materials/Wallpaper001A_2K-PNG',

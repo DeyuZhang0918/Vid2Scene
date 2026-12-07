@@ -8,8 +8,8 @@ Vid2Scene turns a casually captured indoor video (or an ordered sequence of fram
 
 The pipeline combines multi-view geometry, open-vocabulary segmentation, generative asset modeling and agent-based refinement:
 
-1. **Geometry and room shell.** VGGT-Omega estimates per-frame cameras, depth and world points. SAM3 segments walls, floors and ceilings, which align the scene to a Z-up room frame, freeze the four AABB wall inner faces, and independently estimate room height.
-2. **Object discovery and tracking.** DeepSeek progressively discovers furniture categories from coverage-selected frames; SAM3 tracks furniture plus doors/windows across the video. Point-cloud deduplication and post-SAM3D mesh deduplication merge repeated observations of the same instance.
+1. **Object discovery.** Codex analyzes the source video, chooses its own frame samples, and returns furniture and decor categories as SAM3 text prompts. For a frame-directory input, Codex analyzes the supplied images.
+2. **Geometry, room shell, and tracking.** VGGT-Omega estimates per-frame cameras, depth and world points. SAM3 segments the room shell and tracks furniture plus doors/windows across the reconstruction frames. Point-cloud deduplication and post-SAM3D mesh deduplication merge repeated observations of the same instance.
 3. **Unified instance review.** A review agent (DSH headless, with a per-object DeepSeek JSON fallback) checks every candidate against real-frame evidence; only validated explicit rejections are removed.
 4. **Editable asset generation.** SAM3D predicts each object's complete mesh and initial pose. Seedream generates three canonical-front candidates from the same cutout/crop evidence; one DSH agent inspects all candidates plus the originals, selects the best, and writes a **sand3d** program that rebuilds the object as named parts with PBR materials. Per-instance failures fall back to the SAM3D mesh.
 5. **Alignment and semantic placement.** MASt3R correspondences between real and rendered views refine object poses. The relationship model receives annotated frames and the actual sand3d part lists for visible assets. Semantic rules then align objects with gravity, seat them on real upward-facing surfaces, attach or embed them into walls, and cut real door/window openings. A component-level scene graph records the primary support or attachment and verified secondary contacts.
@@ -26,7 +26,7 @@ Further reading:
 
 ## Setup
 
-Requirements: Linux with CUDA (verified on an RTX 4090 D 24 GB under WSL2), Conda, ffmpeg, and — for the asset-replacement and agent stages — the external `dsh` CLI and `sand3d` launcher.
+Run on Linux with CUDA, Conda, and FFmpeg. The pipeline was verified on an RTX 4090 D 24 GB under WSL2. The DeepSeek backend uses the external `dsh` CLI for local agent tasks. Procedural asset generation uses the `sand3d` launcher.
 
 ### 1. Clone
 
@@ -77,14 +77,16 @@ Run from the repository root; all paths are repository-relative.
 
 Authenticate with the Hugging Face CLI and obtain access to the gated Meta repositories before downloading.
 
-### 6. API keys
+### 6. API keys and CLI authentication
 
 Copy `.env.example` to `.env` and fill in:
 
-- `DEEPSEEK_API_KEY` — category discovery, relationship inference, and the review/placement/verification agents (`DEEPSEEK_BASE_URL` defaults to `https://api.deepseek.com`).
+- `DEEPSEEK_API_KEY` — relationship inference and the review/placement/verification agents when using the DeepSeek backend (`DEEPSEEK_BASE_URL` defaults to `https://api.deepseek.com`).
 - `ARK_API_KEY` — Seedream front-view generation (`ARK_IMAGE_MODEL` defaults to `doubao-seedream-5.5`).
 
 Keys are read only from the environment or the git-ignored `.env` and are never logged.
+
+Install and authenticate the Codex CLI for automatic category discovery. Use `codex login status` to check the login and `--codex_bin` to select a different executable. Codex uses local tools such as FFmpeg to inspect the source video. Supply a category-to-relationship JSON file with `--category_path` to bypass discovery.
 
 ### 7. Optional: MoGe-3 metric calibration
 
@@ -110,15 +112,14 @@ python main.py \
   --input_video ./assets/example/hallway.mp4 \
   --output_path ./outputs/hallway_full \
   --max_frames 200 \
-  --discovery_frames 20 \
   --alignment_radius 2 \
   --alignment_iterations 3
 ```
 
-- `--input_video` also accepts a directory of `.jpg/.jpeg/.png` frames; `--max_frames` uniformly subsamples the input (default 160).
-- Without `--category_path`, categories and relationships are inferred automatically; supplying a JSON file overrides category discovery.
+- `--input_video` accepts a video file or a directory of lowercase `.jpg`, `.jpeg`, and `.png` frames. `--max_frames` limits the frames used for reconstruction (default 160). Codex chooses its own samples from the original input during discovery.
+- Without `--category_path`, Codex discovers categories before VGGT-Omega and SAM3 run. Accepted categories and the path to the discovery logs are written to `discovered_categories.json`. The logs are saved under `agent_calls/discovery_*/`.
 - `--floor_material materials/WoodFloor007_2K-PNG --wall_material materials/Wallpaper001A_2K-PNG` adds a textured floor slab and four walls with real door/window openings (walls require the floor option).
-- `--metric_scale` enables optional MoGe-3 metric calibration after export.
+- `--metric_scale` applies MoGe-3 metric calibration after export. `--room_material_fit` also uses a scale estimate before SAM3D to fit the provisional shell.
 - Useful switches: `--disable_replacement`, `--disable_mesh_dedup`, `--disable_room_structures`, `--alignment_rotation_mode {yaw,full}`, `--default_room_height 2.8`.
 
 The main output is `outputs/<scene>/final_scene.glb` together with per-stage audit artifacts (`replacements/`, `structures/`, `scene_structure_graph.json`, validation reports, and more).
@@ -177,9 +178,9 @@ layouts are outside the fitter's model.
 
 ### Codex agent backend
 
-`--agent_backend codex` runs the vision JSON calls and local agent tasks through
-the Codex CLI with `gpt-6.2-sol` at `xhigh`. The CLI uses the current Codex login.
-Ark credentials are still used for Seedream candidate generation.
+`--agent_backend codex` selects the Codex CLI for inference and local agent tasks
+after category discovery. Codex runs with `gpt-6.2-sol` at `xhigh` and uses the
+current Codex login. Seedream candidate generation uses Ark credentials.
 
 ```bash
 codex login status
@@ -188,8 +189,8 @@ python outputs/run_stage35_batch.py --scene all \
 ```
 
 The backend option also applies to `main.py` and `outputs/run_scene_agents.py`.
-Use `--codex_bin` to select the CLI executable. The default backend is
-`deepseek`. The run records Codex turns, model/effort, output schemas, and
+It defaults to `deepseek` for those jobs. Automatic category discovery always
+uses Codex. The run records Codex turns, model/effort, output schemas, and
 successful evidence-tool reads. Asset selection requires tool receipts for
 each of the three candidates and the two captured references before applying
 the existing selected-image and GLB validation.

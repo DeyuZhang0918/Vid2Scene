@@ -205,7 +205,6 @@ def process_scene(name, args):
             "--input_video", config["video"],
             "--output_path", str(scene_dir),
             "--max_frames", "200",
-            "--discovery_frames", "20",
             "--alignment_radius", "2",
             "--alignment_iterations", "3",
             "--floor_material", "./materials/WoodFloor007_2K-PNG",

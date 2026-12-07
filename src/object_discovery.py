@@ -1,7 +1,10 @@
 import json
 import re
+import shutil
+import tempfile
+from pathlib import Path
 
-import numpy as np
+from src.agent_backend import CodexRunner, SCHEMAS
 
 
 CATEGORY_GRANULARITY_GUIDANCE = (
@@ -36,85 +39,102 @@ def is_structural_category(category):
     return any(pattern.search(normalized) for pattern in _STRUCTURAL_CATEGORY_PATTERNS)
 
 
-def select_spatial_coverage_frames(extrinsics, num_frames=20):
-    frame_count = len(extrinsics)
-    if frame_count <= num_frames:
-        return list(range(frame_count))
-    centers = np.einsum(
-        "sji,sj->si",
-        extrinsics[:, :3, :3],
-        -extrinsics[:, :3, 3],
-    )
-    directions = extrinsics[:, 2, :3]
-    center_scale = np.linalg.norm(np.ptp(centers, axis=0))
-    if center_scale > 1e-8:
-        normalized_centers = (centers - centers.mean(axis=0)) / center_scale
-    else:
-        normalized_centers = np.zeros_like(centers)
-    features = np.concatenate([normalized_centers, directions * 0.25], axis=1)
-    selected = [0]
-    while len(selected) < num_frames:
-        distances = np.linalg.norm(features[:, None, :] - features[selected][None, :, :], axis=2)
-        nearest_distances = distances.min(axis=1)
-        nearest_distances[selected] = -np.inf
-        selected.append(int(np.argmax(nearest_distances)))
-    return sorted(selected)
+_DISCOVERY_PROMPT = f"""You build an open-vocabulary category list for indoor 3D asset generation.
+Inspect the ordered visual evidence as multiple views of one scene. Include independently useful assets such
+as furniture, movable objects, and wall-mounted boards and artwork. An object can be cropped or occluded in
+every individual frame. Include its category when views together make the whole object identifiable. Ignore
+reflections, screen content, and parts of larger objects.
+
+Exclude fixed room structure including doors, windows, walls, floors, ceilings, panels and trim, as well as
+floor coverings and small fixtures. Use short, common English names suitable as SAM3 text prompts. Merge
+synonyms and overlapping parent and child classes. {CATEGORY_GRANULARITY_GUIDANCE}
+Return one JSON object with a new_categories array of strings.
+"""
 
 
-def discover_categories(images, extrinsics, client, num_frames=20):
-    selected_frames = select_spatial_coverage_frames(extrinsics, num_frames)
-    registry = []
-    registry_keys = set()
-    system_prompt = (
-        "You build an open-vocabulary category registry for compositional indoor 3D asset generation. "
-        "Include only complete objects that should become independent 3D assets: movable furniture and objects, "
-        "plus wall-mounted movable objects such as boards and paintings. "
-        "Exclude room structure and its fixed parts entirely: walls, floors, ceilings, doors, door frames/casings, "
-        "windows, window frames/casings, wall panels, partitions, baseboards, moldings, wood trim, ledges, handrails, "
-        "and railings. A dedicated room-structure stage will handle doors and windows later, so never report them here. "
-        "Exclude floor coverings (carpets/rugs), small fixtures (outlets, switches, handles, sticky notes), "
-        "and object parts (drawers, chair backs, chair wheels, furniture legs, cabinet doors, door handles). "
-        "If only a part is visible, return nothing for that object; if the complete parent object is visible, "
-        f"use the parent category instead. {CATEGORY_GRANULARITY_GUIDANCE} "
-        "Do not add a more specific subcategory when an existing "
-        "registry category already covers the object. Do not report colors, materials, attributes, or counts. "
-        "Avoid generic labels such as board, furniture, decoration, or fixture; use segmentation-friendly "
-        "names such as whiteboard, corkboard, or bulletin board when those objects are visible."
-    )
-    for frame_id in selected_frames:
-        user_prompt = f"""Current category registry:
-{json.dumps(registry, ensure_ascii=False)}
-
-Inspect the image. Report only complete, independently useful 3D asset categories that are semantically novel relative to the registry.
-Before adding a category, verify that it is not room structure (door, window, wall, floor, ceiling, door/window frame, casing, wall panel, baseboard, molding, trim, ledge, handrail, railing), not an architectural surface, not a floor covering, not a small fixture, and not part of a larger object.
-Treat synonyms, parent/subcategory names, and singular/plural variants as the same category. Do not repeat an existing category or add a more specific subtype.
-Use short, common English noun phrases that can be passed directly to SAM3 as text prompts.
-If there is no novel complete-object category, return an empty list.
-Output format: {{"new_categories": ["category"]}}."""
-        result = client.complete_json(
-            system_prompt,
-            user_prompt,
-            images=[images[frame_id]],
-            max_tokens=1024, task="discovery",
+def _stage_source(source, workspace):
+    if source.is_file():
+        suffix = source.suffix.lower()
+        clip = workspace / (f"clip{suffix}" if re.fullmatch(r"\.[a-z0-9]+", suffix) else "clip")
+        shutil.copyfile(source, clip)
+        instruction = (
+            f"Your sole input is the original local video ./{clip.name}. Use local tools such as ffprobe and ffmpeg "
+            "to extract and inspect visual evidence. Cover the whole timeline and sample more densely where "
+            "an object is briefly visible or cropped."
         )
-        new_categories = result.get("new_categories", [])
-        if not isinstance(new_categories, list):
-            raise ValueError(f"Unexpected category discovery response for frame {frame_id}: {result}")
-        accepted = []
-        for category in new_categories:
-            if not isinstance(category, str):
+        return "video", instruction
+
+    if not source.is_dir():
+        raise ValueError(f"Expected a video file or frame directory: {source}")
+    frames = [path for path in source.iterdir() if path.is_file() and path.suffix in {".jpg", ".jpeg", ".png"}]
+    if not frames:
+        raise ValueError(f"No image files found in directory: {source}")
+    frame_dir = workspace / "frames"
+    frame_dir.mkdir()
+    for frame in frames:
+        shutil.copyfile(frame, frame_dir / frame.name)
+    return "frame_directory", (
+        f"Your sole input is ./frames, containing {len(frames)} source images. Treat numeric filename "
+        "indices as temporal order. Choose how to inspect the full sequence using local tools."
+    )
+
+
+def _parse_categories(text):
+    response = json.loads(text)
+    if not isinstance(response, dict) or set(response) != {"new_categories"}:
+        raise ValueError("Expected an object with a new_categories field")
+    values = response["new_categories"]
+    if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+        raise ValueError("Expected new_categories to be an array of strings")
+    categories = {}
+    for value in values:
+        category = " ".join(value.lower().split())
+        if category and len(category) <= 80 and not is_structural_category(category):
+            categories.setdefault(category.casefold(), category)
+    if not categories:
+        raise ValueError("Codex did not discover any usable object categories")
+    return list(categories.values())
+
+
+def discover_categories(input_path, output_dir, *, codex_bin="codex"):
+    """Run Codex on the source media and save the SAM3 category list and logs."""
+    source = Path(input_path).resolve(strict=True)
+    output_dir = Path(output_dir).resolve()
+    log_root = output_dir / "agent_calls"
+    log_root.mkdir(parents=True, exist_ok=True)
+    log_dir = Path(tempfile.mkdtemp(prefix="discovery_", dir=log_root))
+    runner = CodexRunner(codex_bin)
+    # Keep the agent outside the repository so project notes cannot supply scene categories.
+    with tempfile.TemporaryDirectory(prefix="vid2scene_discovery_", dir="/tmp") as tmp:
+        workspace = Path(tmp)
+        input_kind, instructions = _stage_source(source, workspace)
+        prompt = (
+            f"{_DISCOVERY_PROMPT}\n{instructions} Use only this input as visual evidence. "
+            "Write any intermediate files in your current working directory."
+        )
+        for attempt in range(3):
+            result = runner.run(
+                workspace, prompt, tag="discovery", schema=SCHEMAS["discovery"],
+                output_dir=log_dir / f"attempt{attempt}",
+            )
+            if not result["completed"]:
+                last_error = "Codex did not complete the discovery task"
                 continue
-            category = " ".join(category.strip().lower().split())
-            key = category.casefold()
-            if not category or len(category) > 80 or key in registry_keys:
+            try:
+                categories = _parse_categories(Path(result["final_message_path"]).read_text(encoding="utf-8"))
+            except (ValueError, OSError) as error:
+                last_error = str(error)
                 continue
-            if is_structural_category(category):
-                print(f"[Object discovery] frame={frame_id}, skipped room-structure category: {category}")
-                continue
-            registry.append(category)
-            registry_keys.add(key)
-            accepted.append(category)
-        print(f"[Object discovery] frame={frame_id}, new={accepted}, registry_size={len(registry)}")
-    if not registry:
-        raise RuntimeError("DeepSeek did not discover any object categories")
-    return registry, selected_frames
+            report = {
+                "categories": categories,
+                "backend": runner.backend,
+                "model": runner.model,
+                "input_kind": input_kind,
+                "input_path": str(source),
+                "logs": str(log_dir.relative_to(output_dir)),
+            }
+            report_path = log_dir / "discovered_categories.json"
+            report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            report_path.replace(output_dir / "discovered_categories.json")
+            return categories
+    raise RuntimeError(f"Category discovery failed: {last_error}. See {log_dir}")
